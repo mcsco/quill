@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Quill Settings</title>
+  <link rel="stylesheet" href="ui.css">
+  <script type="module" src="options.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="masthead-inner">
+      <div class="brand"><span class="mark" aria-hidden="true">Q</span> Quill</div>
+      <span class="nav-label">Settings</span>
+    </div>
+  </header>
+  <main class="layout">
+    <aside aria-label="Profile navigation">
+      <div class="side-heading">
+        <h2>Profiles</h2>
+        <button type="button" class="icon-button" id="add" aria-label="New profile" title="New profile">+</button>
+      </div>
+      <nav id="profiles" aria-label="Sync profiles"></nav>
+      <form class="device-box" id="device-form">
+        <label for="device">This device</label>
+        <p class="hint">Name shown alongside the tabs you share.</p>
+        <div class="inline">
+          <input id="device" maxlength="60" required>
+          <button class="button small" type="submit">Save</button>
+        </div>
+        <p id="device-status" class="hint" role="status"></p>
+      </form>
+    </aside>
+    <section class="content" aria-labelledby="heading">
+      <div class="page-heading">
+        <h1 id="heading">New profile</h1>
+        <p id="heading-copy" class="hint">Choose where to sync your bookmarks and tabs.</p>
+        <div class="profile-actions" id="profile-actions" hidden>
+          <button type="button" class="button" id="show-tabs">Synced tabs</button>
+          <button type="button" class="button" id="sync">Sync now</button>
+          <button type="button" class="button" id="backup" hidden>Download bookmark backup</button>
+        </div>
+      </div>
+      <p id="status" class="notice" role="status" hidden></p>
+      <section id="review" class="panel" aria-labelledby="review-heading" hidden>
+        <h2 id="review-heading">Review bookmark deletion</h2>
+        <p id="review-count" class="hint"></p>
+        <button type="button" class="button danger" id="approve">Delete bookmarks and sync</button>
+      </section>
+      <section id="remote-panel" class="panel tab-panel" aria-labelledby="remote-heading" hidden>
+        <div class="side-heading"><h2 id="remote-heading">Tabs from other devices</h2><button type="button" class="button small" id="close-tabs">Close</button></div>
+        <div id="remote-tabs"></div>
+      </section>
+      <form id="profile-form">
+        <section class="panel" aria-labelledby="storage-heading">
+          <h2 id="storage-heading">Storage</h2>
+          <div class="fields">
+            <label>Profile name <input name="name" placeholder="Personal" maxlength="80" required></label>
+            <label>Backend
+              <select name="backend">
+                <option value="webdav">WebDAV</option>
+                <option value="nextcloud">Nextcloud Bookmarks</option>
+              </select>
+            </label>
+            <label class="wide"><span id="url-label">WebDAV file URL</span>
+              <input name="url" type="url" placeholder="https://cloud.example.com/path/quill.json" required>
+              <span class="hint" id="url-hint">Use a full file URL. Quill creates the file in an existing folder.</span>
+            </label>
+            <label>Username <input name="username" autocomplete="off"></label>
+            <div>
+              <label>App password <input name="password" type="password" autocomplete="new-password"></label>
+              <p class="hint" id="password-saved" hidden>A password is saved for this account.</p>
+              <label class="check secondary-row" id="clear-password" hidden><input name="clearPassword" type="checkbox"> Clear saved password</label>
+            </div>
+          </div>
+        </section>
+        <section class="panel" aria-labelledby="scope-heading">
+          <h2 id="scope-heading">What to sync</h2>
+          <div class="fields">
+            <label class="wide">Browser bookmark folder
+              <select name="folder" id="folders"></select>
+              <span class="hint">Includes subfolders and HTTP or HTTPS bookmarks.</span>
+            </label>
+            <div class="wide" id="nextcloud-folder" hidden>
+              <label>Nextcloud Bookmarks folder ID
+                <input name="remoteFolder" inputmode="numeric" placeholder="Select a folder below or enter its ID">
+              </label>
+              <div class="inline secondary-row">
+                <button type="button" class="button small" id="find-folders">Find folders</button>
+                <select id="remote-folders" aria-label="Available Nextcloud folders" hidden></select>
+              </div>
+              <p class="hint">Create a dedicated folder in the Nextcloud Bookmarks app first.</p>
+            </div>
+            <label class="wide">Open tabs
+              <select name="tabMode">
+                <option value="off">Off</option>
+                <option value="all">All web tabs</option>
+                <option value="pinned">Pinned web tabs</option>
+                <option value="selected">Selected tab URLs</option>
+              </select>
+              <span class="hint">Open incoming tabs on demand from the toolbar menu.</span>
+            </label>
+            <div id="tab-picker" class="wide" hidden>
+              <div class="side-heading">
+                <h3>Choose URLs to share</h3>
+                <button type="button" class="button small" id="refresh-tabs">Refresh list</button>
+              </div>
+              <div class="picker-list" id="tab-choices"></div>
+              <p class="hint">A selected URL is shared whenever it is open on this device.</p>
+            </div>
+            <label class="wide" id="nextcloud-tabs" hidden>Nextcloud Files WebDAV URL for tabs
+              <input name="tabUrl" type="url" placeholder="https://cloud.example.com/remote.php/dav/files/you/quill-tabs.json">
+              <span class="hint">Use this same tab file URL on each device.</span>
+            </label>
+          </div>
+        </section>
+        <section class="panel" aria-labelledby="rules-heading">
+          <h2 id="rules-heading">Sync rules</h2>
+          <div class="fields">
+            <label>Direction
+              <select name="direction">
+                <option value="both">Bidirectional</option>
+                <option value="push">Send only</option>
+                <option value="pull">Receive only</option>
+              </select>
+            </label>
+            <label>Interval in minutes <input name="interval" type="number" value="15" min="1" max="1440" required></label>
+            <p id="direction-hint" class="hint wide"></p>
+            <label class="wide" id="encryption">WebDAV encryption passphrase <span class="optional">Optional</span>
+              <input name="passphrase" type="password" minlength="12" autocomplete="new-password">
+              <span class="hint" id="encryption-hint">Use the same passphrase on every device. Set it before the first sync to a new file.</span>
+            </label>
+            <label class="check wide" id="clear-passphrase" hidden><input name="clearPassphrase" type="checkbox"> Clear saved passphrase</label>
+            <label class="check wide"><input name="paused" type="checkbox"> Pause scheduled sync</label>
+          </div>
+        </section>
+        <footer class="form-footer">
+          <button type="submit" class="button primary">Save profile</button>
+          <button type="button" class="button danger" id="remove" hidden>Remove profile</button>
+        </footer>
+      </form>
+      <dialog id="remove-dialog">
+        <form method="dialog">
+          <h2>Remove this profile?</h2>
+          <p class="hint">This removes its local configuration and sync schedule. Existing bookmarks and server data stay where they are.</p>
+          <div class="inline">
+            <button value="cancel" class="button" autofocus>Cancel</button>
+            <button value="remove" class="button danger">Remove profile</button>
+          </div>
+        </form>
+      </dialog>
+    </section>
+  </main>
+</body>
+</html>

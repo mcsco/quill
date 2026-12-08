@@ -16,3 +16,9 @@
 # Log files created by default by the nohup command
 nohup.out
 
+
+# Generated extension packages
+/dist/
+
+# Development dependencies
+/node_modules/
