@@ -47,3 +47,11 @@ After the Bookmarks app was enabled, the live Nextcloud Bookmarks check passed. 
 Brave Origin 158 (Chromium) and Firefox 162 completed the four permission paths with the shipped extension in fresh profiles on isolated displays and a loopback fixture. Invalid settings produced validation feedback without a prompt. Find folders prompted once, and saving the same origin required no second approval. Denying a different origin produced the decline message and left the profile unsaved. Revoking the active origin in each browser's extension settings caused Sync now to report that access was revoked.
 
 After regranting and removing the profile, Firefox's Add-ons Manager showed the origin toggle off. In Brave, the active origin was absent from the extension permission API and a cross-origin read failed, although Site access still showed the remembered grant. Chromium keeps the remembered grant separately from the active set when an extension calls its permissions removal API. [Chromium permission model](https://chromium.googlesource.com/chromium/src/%2B/main/extensions/docs/permissions.md)
+
+## 0.2.0 user testing
+
+A user test on Brave with a live Nextcloud account found two setup issues. The Nextcloud Bookmarks folder picker does not offer the account root (ID `-1`), by design, so bookmarks stored at the root had to be moved into a dedicated folder. Root support was reviewed and deferred. If it is added, it needs bidirectional-only sync, a root-overlaps-everything scope check (the current `checkNextcloudScope` would miss root because `folders()` omits it), a mandatory first-sync review, and live verification of `-1` for children, hash, and ordering.
+
+Tab sync failed with “WebDAV returned an empty or invalid JSON response” because the user had created an empty file at the tab URL. `WebDAV.read` treats only HTTP 404 as a new file, and an empty 200 body fails JSON parsing. Deleting the file fixed it. The README now says not to pre-create the WebDAV file, and the 0.2.0 release notes were updated with the same note.
+
+Next step: in `WebDAV.read` (`extension/storage.js`), treat a 0-byte 200 response as a new empty document while keeping its strong ETag, so the first write uses `If-Match` rather than `If-None-Match: *`. Add a test and verify against a WebDAV fixture.
