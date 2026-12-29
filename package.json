@@ -5,7 +5,10 @@
   "type": "module",
   "scripts": {
     "build": "node scripts/build.mjs",
-    "test": "node --test",
+    "test": "node --test \"test/*.test.js\"",
+    "test:fuzz": "node test/fuzz/webdav.mjs",
+    "test:e2e:chromium": "node test/e2e/run.mjs --browser chromium",
+    "test:e2e:firefox": "node test/e2e/run.mjs --browser firefox",
     "check": "tsc -p jsconfig.json"
   },
   "devDependencies": {

@@ -1,5 +1,5 @@
 import { canPull } from "./model.js";
-import { action, api, byId, element, renderTabs, send, showStatus, statusText } from "./ui.js";
+import { action, api, byId, element, refusedText, renderTabs, send, showStatus, statusText, tabLimitText } from "./ui.js";
 
 const results = byId("results");
 const status = byId("status");
@@ -54,6 +54,10 @@ async function render() {
     button.disabled = info.syncing;
     header.append(element("h2", profile.name), button);
     card.append(header, element("p", statusText(profile, info), info.error ? "hint error" : "hint"));
+    const tabLimit = tabLimitText(info.tabsTruncated);
+    if (tabLimit) card.append(element("p", tabLimit, "hint"));
+    const refused = refusedText(info.refused);
+    if (refused) card.append(element("p", refused, "hint"));
     if (profile.tabMode !== "off" && canPull(profile.direction)) {
       const tabs = element("div", "", "popup-tabs");
       tabs.append(element("h3", "Tabs from other devices"));

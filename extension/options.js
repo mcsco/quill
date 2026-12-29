@@ -1,7 +1,7 @@
 import { endpoint, fileUrl, originPattern, canPull, profileOrigins, validateProfile } from "./model.js";
 
 import { currentTabs } from "./sync.js";
-import { action, api, byId, element, renderTabs, send, showStatus, statusText } from "./ui.js";
+import { action, api, byId, element, refusedText, renderTabs, send, showStatus, statusText, tabLimitText } from "./ui.js";
 
 const form = /** @type {HTMLFormElement} */ (byId("profile-form"));
 /** @typedef {"name" | "url" | "username" | "password" | "remoteFolder" | "tabUrl" | "interval" |
@@ -24,6 +24,7 @@ const addButton = /** @type {HTMLButtonElement} */ (byId("add"));
 const tabsButton = /** @type {HTMLButtonElement} */ (byId("show-tabs"));
 const deviceField = /** @type {HTMLInputElement} */ (byId("device"));
 const remotePicker = /** @type {HTMLSelectElement} */ (byId("remote-folders"));
+const backupPicker = /** @type {HTMLSelectElement} */ (byId("backup-date"));
 const removeDialog = /** @type {HTMLDialogElement} */ (byId("remove-dialog"));
 
 function toggleOptions() {
@@ -104,7 +105,10 @@ function renderNavigation() {
   const list = byId("profiles");
   list.replaceChildren();
   for (const { profile } of records) {
-    const button = action(profile.name, () => selectProfile(profile.id), "profile-link");
+    const button = action(profile.name, () => {
+      // Only the open profile is kept current, so read the status of the one being opened.
+      if (selectProfile(profile.id)) refreshStatus();
+    }, "profile-link");
     if (profile.id === active) button.setAttribute("aria-current", "page");
     button.append(element("span", profile.backend === "webdav" ? "WebDAV" : "Nextcloud Bookmarks", "hint"));
     list.append(button);
@@ -117,6 +121,16 @@ function markDirty(value = true) {
   updateActions();
 }
 
+function renderBackups(times) {
+  byId("backups").hidden = !times.length;
+  const values = times.map(String);
+  if (values.join() === [...backupPicker.options].map(option => option.value).join()) return;
+  // Keep an older backup the user picked. Otherwise select the newest.
+  const chosen = backupPicker.selectedIndex > 0 ? backupPicker.value : "";
+  backupPicker.replaceChildren(...times.map(time => new Option(new Date(time).toLocaleString(), String(time))));
+  if (values.includes(chosen)) backupPicker.value = chosen;
+}
+
 function updateActions() {
   const record = records.find(entry => entry.profile.id === active);
   const info = record?.status;
@@ -124,7 +138,9 @@ function updateActions() {
   syncButton.textContent = info?.syncing ? "Syncing…" : "Sync now";
   syncButton.title = dirty ? "Save your profile changes before syncing." : "";
   approveButton.disabled = pending || dirty || Boolean(info?.syncing);
-  byId("backup").hidden = !info?.hasBackup;
+  renderBackups(info?.backups ?? []);
+  showStatus(byId("tab-limit"), tabLimitText(info?.tabsTruncated));
+  showStatus(byId("refused"), refusedText(info?.refused));
   byId("review").hidden = !info?.review;
   if (info?.review) {
     const { browser, server } = info.review;
@@ -275,8 +291,8 @@ approveButton.addEventListener("click", () => {
   if (review) work(() => runSync(review.token));
 });
 byId("backup").addEventListener("click", () => work(async () => {
-  const backup = await send("backup", { id: active });
-  if (!backup) throw new Error("There is no bookmark backup for this profile.");
+  const backup = await send("backup", { id: active, createdAt: Number(backupPicker.value) });
+  if (!backup) throw new Error("This bookmark backup is no longer available.");
   const escape = value => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;").replaceAll('"', "&quot;");
   function nodes(items) {
@@ -297,7 +313,10 @@ ${nodes([{ title: "Browser before sync", children: backup.browser }, { title: "S
   const url = URL.createObjectURL(new Blob([html], { type: "text/html" }));
   const link = document.createElement("a");
   link.href = url;
-  link.download = `quill-backup-${new Date(backup.createdAt).toISOString().slice(0, 10)}.html`;
+  // Local time, to match the list.
+  const date = new Date(backup.createdAt);
+  const stamp = new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 19).replaceAll(":", "-");
+  link.download = `quill-backup-${stamp}.html`;
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }));

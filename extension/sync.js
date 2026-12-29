@@ -1,14 +1,16 @@
 import {
   BrowserBookmarks, NextcloudBookmarks, checkBrowserScope, checkNextcloudScope,
-  checkRemovals, reconcile, supportedByNextcloud,
+  checkRemovals, excludeUrls, reconcile, supportedByNextcloud, unifyTitles,
 } from "./bookmarks.js";
 import { WebDAV } from "./storage.js";
 import {
   canPull, canPush, changesSinceAttempt, fileUrl, freshSnapshot, mergeTrees, plain,
-  profileOrigins, same, treeEqual, validTree, webUrl,
+  profileOrigins, retainSnapshot, same, treeEqual, validTree, webUrl,
 } from "./model.js";
 
 const heartbeat = 12 * 60 * 60_000;
+const backupLimit = 5;
+const refusedLimit = 100;
 
 export async function currentTabs(api) {
   const tabs = await api.tabs.query({ windowType: "normal" });
@@ -28,11 +30,13 @@ function filterTabs(tabs, profile) {
 }
 
 export function tabSnapshots(existing, tabs, device, now) {
-  const active = existing.filter(item => freshSnapshot(item, now));
+  const active = existing.filter(item => retainSnapshot(item, now));
   if (!tabs) return existing;
+  const others = active.reduce((count, item) => count + (item.id === device.id ? 0 : item.tabs.length), 0);
+  tabs = tabs.slice(0, Math.min(1000, 5000 - others));
   const index = active.findIndex(item => item.id === device.id);
   const current = active[index];
-  if (current?.name === device.name && same(current.tabs, tabs) && now - current.updated < heartbeat) return active;
+  if (current?.name === device.name && treeEqual(current.tabs, tabs) && Math.abs(now - current.updated) < heartbeat) return active;
   const updated = { id: device.id, name: device.name, updated: now, tabs };
   if (index < 0) active.push(updated);
   else active[index] = updated;
@@ -64,13 +68,26 @@ function deletions(before, target) {
   return { removed, total };
 }
 
+// Each bookmark's folder titles, title, and URL.
+function entries(nodes, path = []) {
+  return nodes.flatMap(node => node.url ? [JSON.stringify([...path, node.title, node.url])]
+    : entries(node.children, [...path, node.title]));
+}
+
+// Whether every bookmark that `target` drops from `before` is in the backed up tree.
+function covers(backup, before, target) {
+  const kept = new Set([...entries(backup), ...entries(target)]);
+  return entries(before).every(entry => kept.has(entry));
+}
+
 async function deletionReview(profile, local, remote, target) {
   const browser = canPull(profile.direction) ? deletions(local, target) : { removed: 0, total: 0 };
   const server = canPush(profile.direction) ? deletions(remote, target) : { removed: 0, total: 0 };
-  const large = ({ removed, total }) => removed > 0 && (removed * 2 >= total || removed >= 100);
+  const large = ({ removed, total }) => (removed >= 5 && removed * 2 >= total) || removed >= 100;
   if (!large(browser) && !large(server)) return { browser, server };
+  // Trees from storage or another device can have a different key order.
   const input = new TextEncoder().encode(JSON.stringify([
-    profile.id, profile.direction, profile.folder, profile.remoteFolder, profile.url, local, remote, target,
+    profile.id, profile.direction, profile.folder, profile.remoteFolder, profile.url, ...[local, remote, target].map(plain),
   ]));
   const digest = await crypto.subtle.digest("SHA-256", input);
   const token = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
@@ -78,7 +95,9 @@ async function deletionReview(profile, local, remote, target) {
 }
 
 export async function syncProfile(api, profile, previous, device, fetcher, options = {}) {
-  let state = { ...previous };
+  const { backup: legacyBackup, ...saved } = previous;
+  let state = { ...saved, backups: [...(saved.backups ?? []), ...(legacyBackup ? [legacyBackup] : [])].slice(0, backupLimit) };
+  let tabsTruncated = null;
   const checkpoint = async patch => {
     const next = { ...state, ...patch };
     await options.checkpoint?.(next);
@@ -87,7 +106,8 @@ export async function syncProfile(api, profile, previous, device, fetcher, optio
   const push = canPush(profile.direction);
   const pull = canPull(profile.direction);
   const peers = options.peers ?? [];
-  const localAdapter = profile.folder ? new BrowserBookmarks(api.bookmarks, Boolean(api.runtime?.getBrowserInfo)) : null;
+  const localAdapter = profile.folder ? new BrowserBookmarks(
+    api.bookmarks, Boolean(api.runtime?.getBrowserInfo), profile.backend === "nextcloud") : null;
   const nextcloud = localAdapter && profile.backend === "nextcloud" ? new NextcloudBookmarks(profile, fetcher) : null;
   const storage = fileUrl(profile) ? new WebDAV(profile, fileUrl(profile), fetcher, options.cache?.dav) : null;
   const now = Date.now();
@@ -131,21 +151,37 @@ export async function syncProfile(api, profile, previous, device, fetcher, optio
     if (profile.tabMode === "off") return;
     const devices = pull ? updated.devices.filter(item => item.id !== device.id && freshSnapshot(item, now)) : [];
     await checkpoint({ devices, fileSeen: file.etag !== null || state.fileSeen });
+    const published = updated.devices.find(item => item.id === device.id)?.tabs.length;
+    if (tabs && published < tabs.length) tabsTruncated = { published, open: tabs.length };
   }
 
   async function syncBookmarks(file, remote, remoteRaw, cached = false) {
     await checkBrowserScope(api.bookmarks, profile, peers);
-    const localRaw = await localAdapter.read(profile.folder);
+    const found = await localAdapter.read(profile.folder);
+    // Exclude URLs that Nextcloud refused on every side, so their absence never counts as a deletion.
+    const known = nextcloud && state.refused?.length ? state.refused : [];
+    const present = known.length ? bookmarkCounts(plain(found)).counts : new Map();
+    const refused = known.filter(url => present.has(url));
+    if (refused.length < known.length) await checkpoint({ refused });
+    const visible = nodes => refused.length ? excludeUrls(nodes, refused) : nodes;
+    const synced = tree => tree && refused.length ? plain(visible(tree)) : tree;
+    const localRaw = visible(found);
     const local = plain(localRaw);
+    remote = synced(remote);
+    const serverRaw = remoteRaw && visible(remoteRaw);
+    const previousBase = synced(state.base) ?? [];
     if (remote === null && (state.base || !push)) {
       throw new Error("The WebDAV file has no bookmark data. Sync from a sending device first.");
     }
     const originalRemote = remote ?? [];
     const pending = state.pending;
-    const fromBrowser = pending?.local ? changesSinceAttempt(pending.local, pending.localTarget ?? pending.target, local) : local;
-    const fromServer = pending?.remote ? changesSinceAttempt(pending.remote, pending.remoteTarget ?? pending.target, originalRemote) : originalRemote;
-    const target = push && pull ? mergeTrees(state.base ?? [], fromBrowser, fromServer)
+    const fromBrowser = pending?.local
+      ? changesSinceAttempt(synced(pending.local), synced(pending.localTarget ?? pending.target), local) : local;
+    const fromServer = pending?.remote
+      ? changesSinceAttempt(synced(pending.remote), synced(pending.remoteTarget ?? pending.target), originalRemote) : originalRemote;
+    const combined = push && pull ? mergeTrees(previousBase, fromBrowser, fromServer)
       : pull ? originalRemote : local;
+    const target = push && nextcloud ? unifyTitles(combined, fromServer, previousBase, fromBrowser) : combined;
     if (!validTree(target)) throw new Error("The combined bookmark tree exceeds Quill’s item limits.");
     const writeLocal = pull && !treeEqual(local, target);
     const writeRemote = push && !treeEqual(remote, target);
@@ -161,7 +197,7 @@ export async function syncProfile(api, profile, previous, device, fetcher, optio
       }
       supportedByNextcloud(target);
     }
-    const remoteRemovals = writeRemote ? checkRemovals(remoteRaw ?? originalRemote, target) : 0;
+    const remoteRemovals = writeRemote ? checkRemovals(serverRaw ?? originalRemote, target) : 0;
 
     const review = await deletionReview(profile, local, originalRemote, target);
     if (review.token && review.token !== options.approval) {
@@ -173,7 +209,7 @@ export async function syncProfile(api, profile, previous, device, fetcher, optio
     const writeFile = updated && needsWrite(file, updated);
     async function verifyLocal() {
       await checkBrowserScope(api.bookmarks, profile, peers);
-      if (!same(localRaw, await localAdapter.read(profile.folder))) {
+      if (!same(localRaw, visible(await localAdapter.read(profile.folder)))) {
         throw new Error("Browser bookmarks changed during sync. Run sync again to include the edits.");
       }
     }
@@ -182,12 +218,16 @@ export async function syncProfile(api, profile, previous, device, fetcher, optio
     async function stage(side, original) {
       // Only record the side about to change. A prior write on the other side can
       // have a different target when this is a retry after an intervening edit.
-      const previous = { pending: state.pending ?? null, review: state.review ?? null, backup: state.backup ?? null };
+      const previous = { pending: state.pending ?? null, review: state.review ?? null, backups: state.backups };
       await verifyLocal();
-      const backup = needsBackup && !state.pending?.savedBackup
-        ? { backup: { createdAt: now, browser: local, server: originalRemote } } : {};
+      // An edit since the interrupted attempt can add removals that its backup lacks.
+      const [saved] = state.pending?.savedBackup ? state.backups : [];
+      const covered = saved && (!localRemovals || covers(saved.browser, local, target)) &&
+        (!remoteRemovals || covers(saved.server, originalRemote, target));
+      const backups = needsBackup && !covered
+        ? [{ createdAt: now, browser: local, server: originalRemote }, ...state.backups].slice(0, backupLimit) : state.backups;
       await checkpoint({
-        ...backup,
+        backups,
         pending: { ...state.pending, [side]: original, [side + "Target"]: target,
           savedBackup: needsBackup || Boolean(state.pending?.savedBackup) },
         review: null,
@@ -213,7 +253,13 @@ export async function syncProfile(api, profile, previous, device, fetcher, optio
         nextcloud.beforeMutation = undefined;
         return stage("remote", fromServer);
       };
-      await reconcile(nextcloud, profile.remoteFolder, remoteRaw, target);
+      try {
+        await reconcile(nextcloud, profile.remoteFolder, serverRaw, target);
+      } catch (error) {
+        // Only the next sync excludes the URL. Going on with this one would record it as synced.
+        if (error.refused && refused.length < refusedLimit) await checkpoint({ refused: [...refused, error.refused] });
+        throw error;
+      }
     }
     if (writeLocal) {
       localAdapter.beforeMutation = async () => {
@@ -222,8 +268,10 @@ export async function syncProfile(api, profile, previous, device, fetcher, optio
       };
       await reconcile(localAdapter, profile.folder, localRaw, target);
     }
-    if (state.pending || state.review || !treeEqual(state.base, target)) {
-      await checkpoint({ base: target, pending: null, review: null });
+    // Send-only leaves differing browser titles in place, so remember them to recognize later edits.
+    const base = pull ? target : local;
+    if (state.pending || state.review || !treeEqual(state.base, base)) {
+      await checkpoint({ base, pending: null, review: null });
     }
     if (file) await finishFile(file, updated);
     return true;
@@ -257,5 +305,5 @@ export async function syncProfile(api, profile, previous, device, fetcher, optio
       return true;
     });
   }
-  return { ...state, syncedAt: now };
+  return { ...state, tabsTruncated, syncedAt: now };
 }

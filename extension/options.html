@@ -35,10 +35,15 @@
       <div class="page-heading">
         <h1 id="heading">New profile</h1>
         <p id="heading-copy" class="hint">Choose where to sync your bookmarks and tabs.</p>
+        <p id="tab-limit" class="hint" hidden></p>
+        <p id="refused" class="hint" hidden></p>
         <div class="profile-actions" id="profile-actions" hidden>
           <button type="button" class="button" id="show-tabs">Synced tabs</button>
           <button type="button" class="button" id="sync">Sync now</button>
-          <button type="button" class="button" id="backup" hidden>Download bookmark backup</button>
+          <div class="inline" id="backups" hidden>
+            <select id="backup-date" aria-label="Backup to download"></select>
+            <button type="button" class="button" id="backup">Download bookmark backup</button>
+          </div>
         </div>
       </div>
       <p id="status" class="notice" role="status" hidden></p>

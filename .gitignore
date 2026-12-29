@@ -20,5 +20,8 @@ nohup.out
 # Generated extension packages
 /dist/
 
+# End-to-end evidence and temporary browser profiles
+/test/e2e/output/
+
 # Development dependencies
 /node_modules/

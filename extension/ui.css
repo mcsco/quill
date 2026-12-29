@@ -82,6 +82,8 @@ nav > p { padding: 7px 0; }
 .page-heading { margin-bottom: 24px; }
 .page-heading p { margin-top: 9px; }
 .profile-actions, .form-footer { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 16px; }
+.profile-actions .inline { flex-wrap: wrap; justify-content: start; }
+.profile-actions select { width: auto; max-width: 100%; }
 .form-footer { justify-content: space-between; }
 .panel {
   background: var(--surface);
