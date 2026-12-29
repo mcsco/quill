@@ -41,17 +41,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
   gap: 19px;
 }
 .brand { display: flex; align-items: center; gap: 10px; font-size: 1.65rem; letter-spacing: -.06em; }
-.mark {
-  width: 36px;
-  height: 36px;
-  display: inline-grid;
-  place-items: center;
-  border-radius: 10px;
-  background: var(--accent);
-  color: #faf9ed;
-  font: italic 600 23px/1 Georgia, serif;
-  letter-spacing: -.04em;
-}
+.mark { width: 36px; height: 36px; }
 .nav-label { color: var(--muted); border-left: 1px solid var(--line); padding-left: 19px; }
 
 .layout {
@@ -185,7 +175,7 @@ dialog::backdrop { background: #1e2c2380; }
 .popup { width: 360px; max-width: 100%; }
 .popup .masthead-inner { min-height: 59px; padding: 0 14px; justify-content: space-between; }
 .popup .brand { font-size: 1.43rem; }
-.popup .mark { width: 30px; height: 30px; font-size: 20px; }
+.popup .mark { width: 30px; height: 30px; }
 .popup-main { padding: 13px; }
 .popup-empty, .popup-card {
   background: var(--surface);

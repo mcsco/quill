@@ -55,3 +55,9 @@ A user test on Brave with a live Nextcloud account found two setup issues. The N
 Tab sync failed with “WebDAV returned an empty or invalid JSON response” because the user had created an empty file at the tab URL. `WebDAV.read` treats only HTTP 404 as a new file, and an empty 200 body fails JSON parsing. Deleting the file fixed it. The README now says not to pre-create the WebDAV file, and the 0.2.0 release notes were updated with the same note.
 
 Next step: in `WebDAV.read` (`extension/storage.js`), treat a 0-byte 200 response as a new empty document while keeping its strong ETag, so the first write uses `If-Match` rather than `If-None-Match: *`. Add a test and verify against a WebDAV fixture.
+
+## Icon refresh
+
+The italic Q icon is replaced by a bird with glasses sitting on a book. `assets/icon.svg` is the source for the 32, 48, and 128 px files, and `assets/icon-16.svg` is a simplified, pixel-aligned drawing for 16 px. Export with `rsvg-convert -w <size> <source> -o extension/icons/<size>.png`. The toolbar action previously listed only the 32 px icon, so the manifest now also lists the 16 px one.
+
+User testing in Brave confirmed the toolbar icon but found the old Q still drawn as text in the popup and Settings headers. Both headers now use `icons/128.png`. Both packages were rebuilt and the automated tests passed. The Firefox icon check and Mozilla signing are on hold until the extension is ready for public release. The empty-file fix described above remains open.

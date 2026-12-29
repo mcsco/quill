@@ -18,7 +18,7 @@ for (const browser of ["chromium", "firefox"]) {
     optional_host_permissions: ["https://*/*", "http://localhost/*", "http://127.0.0.1/*", "http://[::1]/*"],
     incognito: "not_allowed",
     icons: Object.fromEntries([16, 32, 48, 128].map(size => [size, `icons/${size}.png`])),
-    action: { default_title: "Quill", default_popup: "popup.html", default_icon: "icons/32.png" },
+    action: { default_title: "Quill", default_popup: "popup.html", default_icon: { 16: "icons/16.png", 32: "icons/32.png" } },
     options_ui: { page: "options.html", open_in_tab: true },
     background: browser === "firefox"
       ? { scripts: ["background.js"], type: "module" }
