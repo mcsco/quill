@@ -1,36 +1,50 @@
 import { aligned, keyed, plain, same, treeEqual, validTree, webUrl } from "./model.js";
 import { checkResponse, readJSON, rejectedWrite, request } from "./storage.js";
 
-function browserNode(node, budget, uniqueUrls, depth = 0) {
+// Identifies a URL within one browser folder.
+const slot = (folder, url) => `${folder} ${url}`;
+
+// The browser IDs that the last sync recorded for its bookmarks, by folder and URL.
+function managedIds(nodes, folder, ids = new Map()) {
+  for (const node of nodes) {
+    if (node.children) managedIds(node.children, node.id, ids);
+    else ids.set(slot(folder, node.url), node.id);
+  }
+  return ids;
+}
+
+/** @param {Map<string, string> | null} known With a map, only one bookmark for a URL in each folder is managed. */
+function browserNode(node, budget, known, depth = 0) {
   if (--budget.remaining < 0 || depth > 100) throw new Error("The selected browser folder exceeds Quill’s item limits.");
   const url = webUrl(node.url);
   if (node.unmodifiable || node.type === "separator" || (node.url !== undefined && !url) || url?.length > 8192) {
     return { id: node.id, skip: true };
   }
   return url ? { id: node.id, title: node.title, url }
-    : { id: node.id, title: node.title, children: browserNodes(node.children ?? [], budget, uniqueUrls, depth + 1) };
+    : { id: node.id, title: node.title, children: browserNodes(node, budget, known, depth + 1) };
 }
 
-function browserNodes(nodes, budget, uniqueUrls, depth = 0) {
-  const urls = new Set();
-  return nodes.map(node => {
-    const item = browserNode(node, budget, uniqueUrls, depth);
-    if (!uniqueUrls || !item.url) return item;
-    if (urls.has(item.url)) return { id: item.id, skip: true, duplicate: item.url };
-    urls.add(item.url);
-    return item;
-  });
+function browserNodes(parent, budget, known, depth = 0) {
+  const items = (parent.children ?? []).map(node => browserNode(node, budget, known, depth));
+  if (!known) return items;
+  const managed = new Map();
+  for (const { id, url } of items) {
+    if (url && (!managed.has(url) || known.get(slot(parent.id, url)) === id)) managed.set(url, id);
+  }
+  return items.map(item => item.url && managed.get(item.url) !== item.id ? { id: item.id, skip: true, duplicate: item.url } : item);
 }
 
 export class BrowserBookmarks {
   /** @type {(() => Promise<void>) | undefined} */
   beforeMutation;
 
-  // With uniqueUrls, only the first bookmark for a URL in each folder is managed.
-  constructor(api, indexesAfterRemoval = false, uniqueUrls = false) {
+  // With uniqueUrls, only one bookmark for a URL in each folder is managed: the one in `base`,
+  // the tree with IDs that the last sync recorded, while it is still there. Otherwise the first.
+  constructor(api, indexesAfterRemoval = false, uniqueUrls = false, base = null) {
     this.api = api;
     this.indexesAfterRemoval = indexesAfterRemoval;
     this.uniqueUrls = uniqueUrls;
+    this.base = base ?? [];
   }
 
   async read(id) {
@@ -44,7 +58,7 @@ export class BrowserBookmarks {
       throw new Error("The selected browser folder is unavailable or read-only.");
     }
     const budget = { remaining: 20_000 };
-    const nodes = browserNodes(root.children, budget, this.uniqueUrls);
+    const nodes = browserNodes(root, budget, this.uniqueUrls ? managedIds(this.base, id) : null);
     if (!validTree(plain(nodes))) throw new Error("The selected browser folder exceeds Quill’s item limits.");
     return nodes;
   }
@@ -103,8 +117,8 @@ export class BrowserBookmarks {
       await this.api.move(id, { parentId: parent, index: destination });
       actual.splice(insertion, 0, ...actual.splice(from, 1));
     };
-    // An excluded duplicate must never precede its managed copy, even between two moves.
-    // Otherwise a sync after an interruption would manage the duplicate instead.
+    // A move must never put a managed copy behind its excluded duplicate, even between two moves.
+    // No ID is recorded for it before a sync completes, so after an interruption the first copy counts.
     const duplicates = new Map();
     if (this.uniqueUrls) {
       const managedUrls = new Map(children.filter(node => node.url && positions.has(node.id)).map(node => [webUrl(node.url), node.id]));
@@ -118,7 +132,8 @@ export class BrowserBookmarks {
       const id = targetIds[index];
       if (!keep.has(id)) {
         const before = next === null ? actual.length : actual.indexOf(next);
-        const overtaken = (duplicates.get(id) ?? []).filter(copy => actual.indexOf(copy) < before);
+        const overtaken = (duplicates.get(id) ?? [])
+          .filter(copy => actual.indexOf(copy) > actual.indexOf(id) && actual.indexOf(copy) < before);
         for (const copy of overtaken) await place(copy, before);
         await place(id, overtaken.length ? actual.indexOf(overtaken[0]) : before);
       }
@@ -189,6 +204,12 @@ export async function checkNextcloudScope(adapter, profile, others) {
   }
 }
 
+// Requests in flight while adding bookmarks, kept low for a personal server.
+const concurrency = 4;
+// A preview looks up at most this many bookmarks, and starts no lookup after this time.
+const lookupLimit = 100;
+const lookupTime = 30_000;
+
 // Bookmarks also answers 400 for a missing permission, a reached limit, or a database error, so read its reason.
 async function refusesUrl(response) {
   if (response.status !== 400) return response.status === 414 || response.status === 422;
@@ -198,6 +219,15 @@ async function refusesUrl(response) {
 
 export class NextcloudBookmarks {
   index = new Map();
+  /** @type {Set<string>} */
+  unordered = new Set();
+  // Adding one of these URLs leaves the title of a bookmark that the account already has, and reports it in `existing`.
+  /** @type {Set<string>} */
+  added = new Set();
+  /** @type {Map<string, string>} */
+  existing = new Map();
+  /** @type {Error | undefined} */
+  failure;
   /** @type {(() => Promise<(() => Promise<void>) | undefined>) | undefined} */
   beforeMutation;
 
@@ -207,6 +237,7 @@ export class NextcloudBookmarks {
   }
 
   async call(path, method = "GET", data) {
+    if (this.failure && path !== "lock") throw this.failure;
     const body = data === undefined ? undefined : JSON.stringify(data);
     const undo = path !== "lock" && method !== "GET" ? await this.beforeMutation?.() : undefined;
     const response = await this.request(this.base + path, {
@@ -308,12 +339,34 @@ export class NextcloudBookmarks {
       if (!Array.isArray(data)) throw new Error("Nextcloud returned an invalid bookmark lookup.");
       const match = data.find(bookmark => webUrl(bookmark?.url ?? bookmark?.target) === url);
       if (!match) continue;
-      if (typeof match.title !== "string") throw new Error("Nextcloud returned an invalid bookmark title.");
+      if (typeof match.title !== "string" || match.title.length > 8192) throw new Error("Nextcloud returned an invalid bookmark title.");
       const entry = { id: remoteId(match.id), title: match.title, url };
       this.index.set(url, entry);
       return entry;
     }
     return null;
+  }
+
+  /** The titles that these URLs already have in the account. It only reads. `unchecked` counts the URLs without an answer. */
+  async titlesElsewhere(urls) {
+    const queue = urls.slice(0, lookupLimit);
+    const deadline = Date.now() + lookupTime;
+    const titles = new Map();
+    let checked = 0;
+    const worker = async () => {
+      while (queue.length && Date.now() <= deadline) {
+        const url = queue.shift();
+        try {
+          const existing = await this.bookmarkByUrl(url);
+          checked++;
+          if (existing) titles.set(url, existing.title);
+        } catch {
+          // The sync reports what is wrong with this URL or the server.
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: concurrency }, worker));
+    return { titles, unchecked: urls.length - checked };
   }
 
   async create(parent, node) {
@@ -331,11 +384,41 @@ export class NextcloudBookmarks {
     }
   }
 
+  // Adds bookmarks to existing folders, a few at a time, and reports each one's ID.
+  async createAll(items) {
+    // Folders that share a URL share one bookmark, so add those one after another.
+    const byUrl = new Map();
+    const parents = new Set();
+    for (const item of items) {
+      byUrl.set(item.node.url, [...(byUrl.get(item.node.url) ?? []), item]);
+      // The server can give bookmarks added at the same time equal positions.
+      if (parents.has(item.parentId)) this.unordered.add(item.parentId);
+      parents.add(item.parentId);
+    }
+    const queue = [...byUrl.values()];
+    const next = async () => {
+      try {
+        for (const { parentId, node, created } of queue.shift()) created((await this.create(parentId, node)).id);
+      } catch (error) {
+        // The first failure stops the others before their next request.
+        this.failure ??= error;
+      }
+    };
+    const worker = async () => {
+      while (queue.length && !this.failure) await next();
+    };
+    // The first write saves the journal, and undoes it if rejected, so nothing may run beside it.
+    if (this.beforeMutation) await next();
+    await Promise.all(Array.from({ length: concurrency }, worker));
+    if (this.failure) throw this.failure;
+  }
+
   async createBookmark(parent, node) {
     const existing = await this.bookmarkByUrl(node.url);
     if (existing) {
       await this.call(`folder/${parent}/bookmarks/${existing.id}`, "POST");
-      if (existing.title !== node.title) await this.rename(existing, node.title);
+      if (this.added.has(node.url)) this.existing.set(node.url, existing.title);
+      else if (existing.title !== node.title) await this.rename(existing, node.title);
       return { ...node, id: existing.id };
     }
     const { item } = await this.call("bookmark", "POST", {
@@ -373,7 +456,7 @@ export class NextcloudBookmarks {
     let next = 0;
     const after = before.map(node => managed.has(identity(node.id, node.type)) ? target[next++] : node);
     if (next !== target.length) throw new Error("Nextcloud bookmarks changed during sync. Run sync again.");
-    if (!same(before, after)) await this.call(`folder/${parent}/childorder`, "PATCH", { data: after });
+    if (this.unordered.has(parent) || !same(before, after)) await this.call(`folder/${parent}/childorder`, "PATCH", { data: after });
   }
 }
 
@@ -410,9 +493,24 @@ export function unifyTitles(tree, server, base, browser) {
     chosen.set(url, renamed.get(url)?.find(title => !current.has(title)) ??
       titles.find(title => current.has(title)) ?? [...current][0] ?? titles[0]);
   }
+  return withTitles(tree, chosen);
+}
+
+/** The tree with these titles, by URL. */
+export function withTitles(tree, titles) {
   const apply = nodes => nodes.map(node => node.children ? { ...node, children: apply(node.children) }
-    : chosen.has(node.url) ? { ...node, title: chosen.get(node.url) } : node);
-  return chosen.size ? apply(tree) : tree;
+    : titles.has(node.url) ? { ...node, title: titles.get(node.url) } : node);
+  return titles.size ? apply(tree) : tree;
+}
+
+/**
+ * The URLs whose browser bookmarks the user renamed. `known` lists bookmarks with the IDs and titles they had before,
+ * and `written` those that an interrupted sync may have changed. Another copy that takes over is not a rename.
+ */
+export function editedUrls(bookmarks, known, written) {
+  const ids = new Set(known.map(node => node.id));
+  const titles = titlesByUrl([...known, ...written]);
+  return new Set(bookmarks.filter(({ id, title, url }) => ids.has(id) && titles.get(url)?.has(title) === false).map(({ url }) => url));
 }
 
 export function supportedByNextcloud(tree, titles = new Map()) {
@@ -435,6 +533,17 @@ export function supportedByNextcloud(tree, titles = new Map()) {
 export function excludeUrls(nodes, urls) {
   return nodes.map(node => urls.includes(node.url ?? node.duplicate ?? node.alias) ? { id: node.id, skip: true }
     : node.children ? { ...node, children: excludeUrls(node.children, urls) } : node);
+}
+
+// The tree without its excluded items, keeping the IDs.
+export function managedNodes(nodes) {
+  return nodes.filter(node => !node.skip).map(node => node.children ? { ...node, children: managedNodes(node.children) } : node);
+}
+
+// Whether two equal trees also have the same IDs and `kept` marks.
+export function sameIds(left, right) {
+  const ids = nodes => nodes.flatMap(node => [node.id, node.kept, ...ids(node.children ?? [])]);
+  return same(ids(left), ids(right));
 }
 
 function hasSkipped(nodes) {
@@ -468,28 +577,38 @@ export function checkRemovals(before, target) {
   return removed;
 }
 
+/** Resolves to the managed nodes of the resulting tree with their IDs. IDs that `createAll` reports are missing. */
 export async function reconcile(adapter, parent, before, target) {
   const pending = [];
+  const added = [];
 
   async function prepare(parentId, children, desiredTree) {
-    if (treeEqual(plain(children), desiredTree)) return;
+    if (treeEqual(plain(children), desiredTree)) return managedNodes(children);
     const previous = keyed(children.filter(node => !node.skip));
     const desired = aligned(desiredTree, previous);
     const ids = [];
     const types = [];
+    const result = [];
     for (const [key, node] of desired) {
       const existing = previous.get(key);
+      types.push(node.url ? "bookmark" : "folder");
+      if (!existing && node.url && adapter.createAll) {
+        const index = ids.push(null) - 1;
+        added.push({ parentId, node, created: id => { ids[index] = id; } });
+        continue;
+      }
       const current = existing ?? await adapter.create(parentId, node);
       if (node.children) {
-        await prepare(current.id, existing?.children ?? [], node.children);
+        result.push({ id: current.id, title: node.title, children: await prepare(current.id, existing?.children ?? [], node.children) });
       } else if (current.title !== node.title) {
         await adapter.rename(current, node.title);
       }
+      if (node.url) result.push({ id: current.id, title: node.title, url: node.url });
       ids.push(current.id);
-      types.push(node.url ? "bookmark" : "folder");
     }
     const removed = [...previous].reverse().filter(([key]) => !desired.has(key)).map(([, node]) => node);
     pending.push({ parentId, ids, types, removed });
+    return result;
   }
 
   async function remove(node, parentId) {
@@ -497,10 +616,12 @@ export async function reconcile(adapter, parent, before, target) {
     await adapter.remove(node, parentId);
   }
 
-  await prepare(parent, before, target);
+  const result = await prepare(parent, before, target);
+  if (added.length) await adapter.createAll(added);
   // Attach bookmarks to their new folders before removing their old memberships.
   for (const entry of pending) {
     for (const node of entry.removed) await remove(node, entry.parentId);
     await adapter.order(entry.parentId, entry.ids, entry.types);
   }
+  return result;
 }

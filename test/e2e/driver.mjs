@@ -298,7 +298,7 @@ class ChromiumDevice extends Device {
       "--disable-sync", "--window-size=1100,900",
       // Fixtures are on 127.0.0.1; every other host fails to resolve.
       "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
-      `--load-extension=${this.extension}`, "about:blank"], isolatedEnv(this.profile));
+      ...(this.installed ? [] : [`--load-extension=${this.extension}`]), "about:blank"], isolatedEnv(this.profile));
     const port = await until(async () => (await readFile(portFile, "utf8").catch(() => "")).split("\n")[0], "Brave to start");
     this.port = port;
     await this.attach();
@@ -391,6 +391,20 @@ class ChromiumDevice extends Device {
     }, this.base.split("//")[1]);
     await sleep(1500);
     await page.close();
+  }
+
+  /** Restarts the browser on the same profile. --load-extension reinstalls the extension at every start, which never sends
+   * runtime.onStartup, so this first records it as an ordinary unpacked extension, like one added with Load unpacked. */
+  async restart() {
+    await this.quit();
+    this.settingsPage = undefined;
+    const path = join(this.profile, "Default", "Preferences");
+    const data = JSON.parse(await readFile(path, "utf8"));
+    data.extensions.settings[this.base.split("//")[1]].location = 4;
+    data.extensions.ui = { ...data.extensions.ui, developer_mode: true };
+    await writeFile(path, JSON.stringify(data));
+    this.installed = true;
+    await this.spawn();
   }
 
   /** Replaces the files of the installed extension and restarts the browser on the same profile. */

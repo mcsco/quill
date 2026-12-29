@@ -1,6 +1,7 @@
 import { endpoint, fileUrl, originPattern, canPull, profileOrigins, validateProfile } from "./model.js";
 
 import { currentTabs } from "./sync.js";
+import { connectionProfile } from "./connection.js";
 import { setupHelp } from "./help.js";
 import { action, api, byId, element, refusedText, renderTabs, send, showStatus, statusText, tabLimitText } from "./ui.js";
 
@@ -27,6 +28,9 @@ const deviceField = /** @type {HTMLInputElement} */ (byId("device"));
 const remotePicker = /** @type {HTMLSelectElement} */ (byId("remote-folders"));
 const backupPicker = /** @type {HTMLSelectElement} */ (byId("backup-date"));
 const removeDialog = /** @type {HTMLDialogElement} */ (byId("remove-dialog"));
+const previewButton = /** @type {HTMLButtonElement} */ (byId("preview"));
+const restoreButton = /** @type {HTMLButtonElement} */ (byId("restore"));
+const restoreDialog = /** @type {HTMLDialogElement} */ (byId("restore-dialog"));
 
 function toggleOptions() {
   const nextcloud = fields.backend.value === "nextcloud";
@@ -118,6 +122,8 @@ function renderNavigation() {
   else addButton.setAttribute("aria-current", "page");
 }
 
+const count = (number, one, many) => `${number.toLocaleString()} ${number === 1 ? one : many}`;
+
 function renderSummary(record) {
   const pill = byId("status-pill");
   pill.hidden = !record;
@@ -129,7 +135,6 @@ function renderSummary(record) {
         : info.syncedAt ? ["ok", "Up to date"] : ["idle", "Not synced yet"];
   pill.dataset.state = state;
   pill.textContent = label;
-  const count = (number, one, many) => `${number.toLocaleString()} ${number === 1 ? one : many}`;
   const others = info.devices?.length ?? 0;
   showStatus(byId("status-detail"), [
     profile.folder && info.bookmarks != null && count(info.bookmarks, "bookmark", "bookmarks"),
@@ -143,17 +148,115 @@ function renderSummary(record) {
 
 function markDirty(value = true) {
   dirty = value;
+  // Results describe the settings that were tested, not later edits.
+  byId("connection-results").replaceChildren();
   updateActions();
 }
 
-function renderBackups(times) {
+function renderBackups(times, reviewed) {
   byId("backups").hidden = !times.length;
   const values = times.map(String);
-  if (values.join() === [...backupPicker.options].map(option => option.value).join()) return;
+  const options = times.map(time =>
+    new Option(new Date(time).toLocaleString() + (reviewed.includes(time) ? " · large deletion" : ""), String(time)));
+  const shown = list => list.map(option => option.value + option.text).join();
+  if (shown(options) === shown([...backupPicker.options])) return;
   // Keep an older backup the user picked. Otherwise select the newest.
   const chosen = backupPicker.selectedIndex > 0 ? backupPicker.value : "";
-  backupPicker.replaceChildren(...times.map(time => new Option(new Date(time).toLocaleString(), String(time))));
+  backupPicker.replaceChildren(...options);
   if (values.includes(chosen)) backupPicker.value = chosen;
+}
+
+function bookmarkList({ total, items }) {
+  const list = element("ul", "", "tab-list");
+  for (const { title, url, path, from, oldTitle, browserTitle } of items) {
+    const row = document.createElement("li");
+    const place = path.join(" / ");
+    row.append(element("span", title || url), element("span", url, "hint"));
+    if (oldTitle !== undefined && oldTitle !== title) row.append(element("span", `Was named “${oldTitle}”`, "hint"));
+    if (browserTitle !== undefined) row.append(element("span", `Named “${browserTitle}” in this browser`, "hint"));
+    if (from) row.append(element("span", `Moved from ${from.join(" / ") || "the synced folder"} to ${place || "the synced folder"}`, "hint"));
+    else if (place) row.append(element("span", `In ${place}`, "hint"));
+    list.append(row);
+  }
+  const more = total - items.length;
+  return more ? [list, element("p", `and ${more.toLocaleString()} more`, "hint")] : [list];
+}
+
+const kinds = [["added", "Add", "Bookmarks to add"], ["removed", "Remove", "Bookmarks to remove"],
+  ["moved", "Move", "Bookmarks to move"], ["renamed", "Rename", "Bookmarks to rename"]];
+const sides = [["browser", "In this browser"], ["server", "On the server"]];
+
+function sideSummary(side) {
+  const { folders, order, kept, elsewhere } = side;
+  return [
+    ...kinds.map(([kind, label]) => side[kind].total && `${label} ${side[kind].total.toLocaleString()}`),
+    kept?.total && `Keep ${count(kept.total, "existing Nextcloud title", "existing Nextcloud titles")}`,
+    elsewhere?.total && `Rename ${elsewhere.total.toLocaleString()} elsewhere in your Nextcloud account`,
+    folders.added && `Add ${count(folders.added, "folder", "folders")}`,
+    folders.removed && `Remove ${count(folders.removed, "folder", "folders")}`,
+    order && "Order changes only",
+  ].filter(Boolean).join(" · ");
+}
+
+function renderPreview(plan) {
+  const changes = plan.browser ? sides.map(([name, label]) => ({ label, side: plan[name], summary: sideSummary(plan[name]) })) : [];
+  const changed = changes.some(({ summary }) => summary);
+  showStatus(byId("preview-status"), plan.stop ? `This sync would stop: ${plan.stop}`
+    : plan.review ? "This sync would pause for your approval because it would remove many bookmarks."
+      : changed ? "" : "Nothing to sync. Both sides match.", Boolean(plan.stop));
+  byId("preview-changes").replaceChildren(...(changed ? changes : []).map(({ label, side, summary }) => {
+    const section = element("div", "", "change-side");
+    section.append(element("h3", label), element("p", summary || "No changes", "hint"));
+    // Only a Nextcloud plan has these lists.
+    const { kept, elsewhere } = side;
+    if (kept?.total) {
+      section.append(element("p", "Nextcloud keeps one title per address. A bookmark that is already elsewhere in the account keeps its title there, unless you rename it in this browser after it has synced.", "hint"));
+    }
+    if (elsewhere?.total || (elsewhere && side.renamed.total)) {
+      section.append(element("p", "Nextcloud keeps one title per address, so a rename shows in every folder of the account that holds the bookmark.", "hint"));
+    }
+    if (elsewhere?.unchecked) {
+      section.append(element("p", `Not checked for another title elsewhere in the account: ${count(elsewhere.unchecked, "bookmark", "bookmarks")}. Any that have one keep it.`, "hint"));
+    }
+    for (const [kind, , title] of [...kinds, ["kept", "", "Bookmarks that keep their existing Nextcloud title"], ["elsewhere", "", "Bookmarks to rename elsewhere in your Nextcloud account"]]) {
+      if (!side[kind]?.total) continue;
+      const group = element("details", "", "snapshot");
+      group.append(element("summary", title), ...bookmarkList(side[kind]));
+      section.append(group);
+    }
+    return section;
+  }));
+}
+
+function hidePreview() {
+  byId("preview-panel").hidden = true;
+}
+
+// Lists what the paused deletion would remove. The token names the exact plan, so a list is only shown for that one.
+let reviewed = "";
+async function showReview(token) {
+  reviewed = token;
+  const region = byId("review-items");
+  region.replaceChildren(element("p", "Loading the bookmarks…", "hint"));
+  let content;
+  let listed = false;
+  try {
+    const plan = await send("preview", { id: active });
+    listed = plan.review?.token === token;
+    if (listed) {
+      content = sides.filter(([name]) => plan[name].removed.total)
+        .flatMap(([name, label]) => [element("h3", label), ...bookmarkList(plan[name].removed)]);
+    } else {
+      content = [element("p", plan.stop ? `Could not list the bookmarks: ${plan.stop}`
+        : "The changes are different from when this sync paused. Press Sync now to review the current ones.", "hint error")];
+    }
+  } catch (error) {
+    content = [element("p", `Could not list the bookmarks: ${error.message}`, "hint error")];
+  }
+  if (reviewed !== token) return;
+  region.replaceChildren(...content);
+  // Without a list, the next update of the page tries again.
+  if (!listed) reviewed = "";
 }
 
 function updateActions() {
@@ -163,9 +266,20 @@ function updateActions() {
   syncButton.textContent = info?.syncing ? "Syncing…" : "Sync now";
   syncButton.title = dirty ? "Save your profile changes before syncing." : "";
   approveButton.disabled = pending || dirty || Boolean(info?.syncing);
+  const unavailable = dirty ? "Save your profile changes before previewing."
+    : record && !record.profile.folder ? "This profile does not sync bookmarks."
+      : info?.syncing ? "Wait for the running sync to finish." : "";
+  previewButton.disabled = pending || Boolean(unavailable);
+  previewButton.title = unavailable;
+  const blocked = dirty ? "Save your profile changes before restoring."
+    : record?.profile.direction === "pull" ? "A receive-only profile mirrors the server, so its next sync would remove the restored bookmarks."
+      : record && !record.profile.folder ? "This profile does not sync bookmarks."
+        : info?.review ? "Resolve the deletion review before restoring." : "";
+  restoreButton.disabled = pending || Boolean(blocked) || Boolean(info?.syncing);
+  restoreButton.title = blocked;
   byId("unsaved").hidden = !dirty;
   renderSummary(record);
-  renderBackups(info?.backups ?? []);
+  renderBackups(info?.backups ?? [], info?.reviewedBackups ?? []);
   showStatus(byId("tab-limit"), tabLimitText(info?.tabsTruncated));
   showStatus(byId("refused"), refusedText(info?.refused));
   byId("review").hidden = !info?.review;
@@ -176,6 +290,10 @@ function updateActions() {
       server.removed && `${server.removed} of ${server.total} bookmarks on the server`,
     ].filter(Boolean);
     byId("review-count").textContent = `This sync would remove ${changes.join(" and ")}.`;
+    if (info.review.token !== reviewed) {
+      if (pending || dirty || info.syncing) byId("review-items").replaceChildren();
+      else showReview(info.review.token);
+    }
   }
 }
 
@@ -200,6 +318,7 @@ function selectProfile(id, force = false) {
   form.reset();
   remotePicker.hidden = true;
   byId("remote-panel").hidden = true;
+  hidePreview();
   for (const name of ["name", "backend", "url", "username", "direction", "interval",
     "remoteFolder", "tabMode", "tabUrl"]) {
     if (profile) fields[name].value = profile[name];
@@ -269,10 +388,9 @@ form.addEventListener("change", toggleOptions);
 window.addEventListener("beforeunload", event => {
   if (dirty) event.preventDefault();
 });
-form.addEventListener("submit", event => {
-  event.preventDefault();
+function formInput() {
   toggleOptions();
-  const input = { id: active, backend: fields.backend.value, folder: folderField.value, url: fields.url.value,
+  return { id: active, backend: fields.backend.value, folder: folderField.value, url: fields.url.value,
     name: fields.name.value, username: fields.username.value, password: fields.password.value,
     direction: fields.direction.value, interval: fields.interval.value,
     tabMode: fields.tabMode.value, paused: fields.paused.checked,
@@ -280,13 +398,18 @@ form.addEventListener("submit", event => {
     tabUrl: fields.tabUrl.disabled ? "" : fields.tabUrl.value,
     passphrase: fields.passphrase.disabled ? "" : fields.passphrase.value,
     clearPassword: fields.clearPassword.checked, clearPassphrase: fields.clearPassphrase.checked };
+}
+// Presence flags for validation. Only the background can resolve the actual saved secrets.
+function savedProfile() {
+  const existing = records.find(entry => entry.profile.id === active)?.profile;
+  return existing && { ...existing, password: existing.hasPassword ? "saved credential" : "",
+    passphrase: existing.hasPassphrase ? "saved credential" : "" };
+}
+form.addEventListener("submit", event => {
+  event.preventDefault();
+  const input = formInput();
   work(async () => {
-    const existing = records.find(entry => entry.profile.id === active)?.profile;
-    // Validate against presence flags. Only the background can resolve the actual saved secrets.
-    const profile = validateProfile(input, existing && {
-      ...existing, password: existing.hasPassword ? "saved credential" : "",
-      passphrase: existing.hasPassphrase ? "saved credential" : "",
-    });
+    const profile = validateProfile(input, savedProfile());
     if (!await api.permissions.request({ origins: profileOrigins(profile) })) throw new Error("Backend access was declined.");
     const saved = await send("save", { profile: input });
     await loadProfiles();
@@ -297,6 +420,7 @@ form.addEventListener("submit", event => {
 });
 
 async function runSync(approval) {
+  hidePreview();
   showStatus(status, "Syncing…");
   const result = await send("sync", { id: active, approval });
   await loadProfiles();
@@ -313,6 +437,17 @@ async function runSync(approval) {
 }
 
 syncButton.addEventListener("click", () => work(() => runSync()));
+previewButton.addEventListener("click", () => work(async () => {
+  byId("preview-panel").hidden = false;
+  byId("preview-changes").replaceChildren();
+  showStatus(byId("preview-status"), "Reading both sides…");
+  try {
+    renderPreview(await send("preview", { id: active }));
+  } catch (error) {
+    showStatus(byId("preview-status"), error.message, true);
+  }
+}));
+byId("close-preview").addEventListener("click", hidePreview);
 approveButton.addEventListener("click", () => {
   const review = records.find(entry => entry.profile.id === active)?.status.review;
   if (review) work(() => runSync(review.token));
@@ -347,6 +482,41 @@ ${nodes([{ title: "Browser before sync", children: backup.browser }, { title: "S
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }));
+
+const restored = ({ bookmarks, folders }) => count(bookmarks, "bookmark", "bookmarks") +
+  (folders ? ` and ${count(folders, "folder", "folders")}` : "");
+let restoring = { createdAt: 0, token: "" };
+restoreButton.addEventListener("click", () => work(async () => {
+  const createdAt = Number(backupPicker.value);
+  const plan = await send("restore", { id: active, createdAt });
+  restoring = { createdAt, token: plan.token };
+  if (!plan.bookmarks) {
+    showStatus(status, "Nothing to restore. Every bookmark in this backup is already in the folder.");
+    return;
+  }
+  showStatus(status, "");
+  // The form can still show a folder that another Settings tab has replaced.
+  const folder = [...folderField.options].find(option => option.value === plan.folder)?.text;
+  byId("restore-count").textContent = `This adds ${restored(plan)} to ${folder ? `“${folder}”` : "the synced folder"}.`;
+  byId("restore-items").replaceChildren(...plan.items.map(({ title, url }) => {
+    const row = document.createElement("li");
+    row.append(element("span", title || url), element("span", url, "hint"));
+    return row;
+  }));
+  const more = plan.bookmarks - plan.items.length;
+  showStatus(byId("restore-more"), more ? `and ${more.toLocaleString()} more` : "");
+  restoreDialog.returnValue = "";
+  restoreDialog.showModal();
+}));
+restoreDialog.addEventListener("close", () => {
+  if (restoreDialog.returnValue !== "restore") return;
+  work(async () => {
+    const result = await send("restore", { id: active, ...restoring, apply: true });
+    await loadProfiles();
+    const paused = records.find(entry => entry.profile.id === active)?.profile.paused;
+    showStatus(status, `Restored ${restored(result)}.${paused ? " Press Sync now to send them to the server." : ""}`);
+  });
+});
 
 byId("show-tabs").addEventListener("click", () => {
   byId("remote-panel").hidden = false;
@@ -387,6 +557,34 @@ byId("refresh-tabs").addEventListener("click", async () => {
   } catch (error) {
     showStatus(status, error.message, true);
   }
+});
+
+byId("test-connection").addEventListener("click", () => {
+  const input = formInput();
+  const region = byId("connection-results");
+  work(async () => {
+    region.replaceChildren(element("p", "Testing the connection…", "hint"));
+    try {
+      const profile = connectionProfile(input, savedProfile());
+      if (!await api.permissions.request({ origins: profileOrigins(profile) })) throw new Error("Backend access was declined.");
+      const results = await send("testConnection", { profile: input });
+      const failed = results.filter(result => result.state === "failed").length;
+      const list = element("ul", "", "check-results");
+      for (const { name, state, detail } of results) {
+        const row = document.createElement("li");
+        const pill = element("span", { passed: "Passed", failed: "Failed", skipped: "Skipped" }[state], "pill");
+        pill.dataset.state = { passed: "ok", failed: "attention", skipped: "idle" }[state];
+        const text = document.createElement("div");
+        text.append(element("h3", name), element("p", detail, "hint"));
+        row.append(pill, text);
+        list.append(row);
+      }
+      region.replaceChildren(element("p", failed ? `${failed} of ${results.length} checks failed.` : "The connection works.",
+        failed ? "status-line error" : "status-line"), list);
+    } catch (error) {
+      region.replaceChildren(element("p", error.message, "status-line error"));
+    }
+  });
 });
 
 byId("find-folders").addEventListener("click", () => work(async () => {
@@ -462,7 +660,13 @@ api.storage.onChanged.addListener((changes, area) => {
   if (area === "local" && (changes.profiles || changes[`state:${active}`])) refreshStatus();
 });
 api.runtime.onMessage.addListener(message => {
-  if (message.type === "syncSettled" && message.id === active) refreshStatus();
+  if (message.type !== "syncSettled" || message.id !== active) return;
+  refreshStatus();
+  // The listed changes were made or have changed. While an action is pending, the preview is still being read.
+  if (!pending && !byId("preview-panel").hidden) {
+    byId("preview-changes").replaceChildren();
+    showStatus(byId("preview-status"), "A sync has run since this preview. Preview again to see what is left.");
+  }
 });
 
 async function initialize() {

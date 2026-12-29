@@ -198,6 +198,7 @@ export class Fixture {
       }
       return reply(file ? 204 : 201, "", { ETag: this.put(path, body) });
     }
+    if (req.method === "DELETE") return reply(this.delete(path) ? 204 : 404, "");
     return reply(405, "");
   }
 

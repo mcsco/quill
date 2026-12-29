@@ -81,6 +81,17 @@ From the same review, in both browsers:
   sync's own writes start no further sync.
 - `sync-on-change-races`, `sync-on-change-move`: an edit during a slow upload, a switch to receive-only, Sync now right
   after an edit, and a move between two profiles on one Nextcloud account.
+- `connection-test`: Test connection on a compliant server, one that ignores `If-Match`, wrong credentials, and the
+  Nextcloud emulation; the probe file is gone afterwards and nothing is saved.
+- `sync-at-start` (Chromium only): unpaused profiles sync about ten seconds after a browser restart. Uses
+  `device.restart()`.
+- `preview-changes`: Preview changes lists both sides before and after syncs with GET requests only, a Nextcloud preview names a bookmark
+  it would rename in an unrelated folder, the deletion review
+  names the bookmarks and notices a changed plan, and an approved deletion's backup is labelled.
+- `restore-changed`: another Settings tab changes the folders, then removes the profile, while the Restore dialog is open.
+  Confirming it writes nothing to either folder or server, and the reopened dialog names the new folder.
+- `restore-backup`: a backup is restored through the dialog, reaches the server without Sync now, and comes back on a
+  second device.
 
 `device.syncInterrupted(method, count)` wraps `bookmarks[method]` in the running background context, so the browser really
 performs `count` calls and the sync then stops. Chromium's worker is stopped through CDP. In Firefox the last call reports an
