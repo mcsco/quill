@@ -48,9 +48,13 @@
         <div class="profile-actions" id="profile-actions" hidden>
           <button type="button" class="button" id="show-tabs">Synced tabs</button>
           <button type="button" class="button primary" id="sync">Sync now</button>
+          <button type="button" class="button" id="preview">Preview changes</button>
+          <button type="button" class="help" data-help="preview" aria-label="About the preview" aria-expanded="false">?</button>
           <div class="inline" id="backups" hidden>
-            <select id="backup-date" aria-label="Backup to download"></select>
+            <select id="backup-date" aria-label="Bookmark backup"></select>
             <button type="button" class="button" id="backup">Download bookmark backup</button>
+            <button type="button" class="button" id="restore">Restore</button>
+            <button type="button" class="help" data-help="restore" aria-label="About restoring a backup" aria-expanded="false">?</button>
           </div>
         </div>
       </section>
@@ -58,7 +62,13 @@
       <section id="review" class="panel" aria-labelledby="review-heading" hidden>
         <h2 id="review-heading">Review bookmark deletion</h2>
         <p id="review-count" class="hint"></p>
+        <div id="review-items"></div>
         <button type="button" class="button danger" id="approve">Delete bookmarks and sync</button>
+      </section>
+      <section id="preview-panel" class="panel tab-panel" aria-labelledby="preview-heading" hidden>
+        <div class="side-heading"><h2 id="preview-heading">Changes in the next sync</h2><button type="button" class="button small" id="close-preview">Close</button></div>
+        <p id="preview-status" class="status-line" role="status" hidden></p>
+        <div id="preview-changes"></div>
       </section>
       <section id="remote-panel" class="panel tab-panel" aria-labelledby="remote-heading" hidden>
         <div class="side-heading"><h2 id="remote-heading">Tabs from other devices</h2><button type="button" class="button small" id="close-tabs">Close</button></div>
@@ -96,6 +106,13 @@
               <input id="f-password" name="password" type="password" autocomplete="new-password">
               <p class="hint" id="password-saved" hidden>A password is saved for this account.</p>
               <label class="check secondary-row" id="clear-password" hidden><input name="clearPassword" type="checkbox"> Clear saved password</label>
+            </div>
+            <div class="field wide">
+              <div class="field-label">
+                <button type="button" class="button small" id="test-connection">Test connection</button>
+                <button type="button" class="help" data-help="test" aria-label="About the connection test" aria-expanded="false">?</button>
+              </div>
+              <div id="connection-results" role="status"></div>
             </div>
           </div>
           </section>
@@ -190,6 +207,19 @@
           <div class="inline">
             <button value="cancel" class="button" autofocus>Cancel</button>
             <button value="remove" class="button danger">Remove profile</button>
+          </div>
+        </form>
+      </dialog>
+      <dialog id="restore-dialog" aria-labelledby="restore-heading">
+        <form method="dialog">
+          <h2 id="restore-heading">Restore this backup?</h2>
+          <p id="restore-count"></p>
+          <ul id="restore-items" class="tab-list"></ul>
+          <p id="restore-more" class="hint" hidden></p>
+          <p class="hint">Nothing already in the folder is removed, moved, or renamed. The next sync sends the added bookmarks to the server.</p>
+          <div class="inline">
+            <button value="cancel" class="button" autofocus>Cancel</button>
+            <button value="restore" class="button primary">Restore</button>
           </div>
         </form>
       </dialog>

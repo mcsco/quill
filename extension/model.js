@@ -3,6 +3,12 @@ export const canPush = direction => direction !== "pull";
 export const canPull = direction => direction !== "push";
 export const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 
+/** A SHA-256 of a plan, so that a confirmation only applies to what was shown. Chromium sorts the keys of stored objects, so list named fields. */
+export async function planToken(value) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(value)));
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
 export function webUrl(value) {
   if (typeof value !== "string" || !value) return null;
   try {

@@ -1,8 +1,10 @@
 import {
-  accountScope, canPull, canPush, endpoint, fileUrl, originPattern, plain, profileOrigins, same, treeEqual, validateProfile,
+  accountScope, canPull, canPush, endpoint, fileUrl, originPattern, plain, planToken, profileOrigins, same, treeEqual, validateProfile,
 } from "./model.js";
 import { BrowserBookmarks, NextcloudBookmarks, checkBrowserScope, checkNextcloudScope, excludeUrls } from "./bookmarks.js";
-import { syncProfile } from "./sync.js";
+import { previewSync, syncProfile } from "./sync.js";
+import { connectionProfile, testConnection } from "./connection.js";
+import { additions, forgetRestored, planRestore, writeRestore } from "./restore.js";
 
 const api = globalThis.browser ?? globalThis.chrome;
 const prefix = "quill:";
@@ -39,7 +41,7 @@ const inline = state => Boolean(state) && [...parts, "backup"].some(name => name
 
 async function readState(id) {
   const data = await api.storage.local.get(profileKeys(id));
-  const { backupTimes, backup, ...state } = data[stateKey(id)] ?? {};
+  const { backupTimes, reviewedTimes, backup, ...state } = data[stateKey(id)] ?? {};
   return {
     ...state,
     base: state.base ?? data[`base:${id}`] ?? null,
@@ -49,6 +51,8 @@ async function readState(id) {
 }
 
 const countBookmarks = nodes => nodes.reduce((count, node) => count + (node.url ? 1 : countBookmarks(node.children)), 0);
+
+const reviewedTimes = backups => backups.filter(item => item.reviewed).map(item => item.createdAt);
 
 function stateChanges(id, stored, next) {
   const { base, pending, backups, ...small } = next;
@@ -63,7 +67,7 @@ function stateChanges(id, stored, next) {
     .some(name => !parts.includes(name) && name !== "bookmarkCount" && stored[name] !== small[name])) {
     // The count lets the status view describe the base without loading it.
     changes[stateKey(id)] = { ...small, bookmarkCount: base ? countBookmarks(base) : null,
-      backupTimes: backups.map(item => item.createdAt) };
+      backupTimes: backups.map(item => item.createdAt), reviewedTimes: reviewedTimes(backups) };
   }
   return changes;
 }
@@ -283,6 +287,22 @@ async function run(profile, peers, approval) {
   return visibleStatus(profile, state);
 }
 
+// One Nextcloud account has one lock, so its bookmark syncs take turns. Other syncs only wait for a preview of their profile.
+const turnKey = profile => profile.backend === "nextcloud" && profile.folder ? JSON.stringify(accountScope(profile)) : profile.id;
+
+// Makes later syncs and previews with this key wait for this task.
+function holdTurn(key, task) {
+  const settled = task.catch(() => {});
+  turns.set(key, settled);
+  settled.then(() => { if (turns.get(key) === settled) turns.delete(key); });
+}
+
+// Chromium stops a worker after 30 seconds without an extension API call, and fetch does not count.
+function keepAwake(task) {
+  const alive = setInterval(() => api.runtime.getPlatformInfo().catch(() => {}), 20_000);
+  return task.finally(() => clearInterval(alive));
+}
+
 // Reserve per-profile work briefly. Read-only views and different profiles never wait on its network calls.
 /** @param {string} id @param {{scheduled?: boolean, changed?: boolean, approval?: string}} [request] */
 async function startSync(id, { scheduled = false, changed = false, approval } = {}) {
@@ -306,9 +326,8 @@ async function startSync(id, { scheduled = false, changed = false, approval } = 
     }
     // This sync reads the browser now, so it covers a change that is still waiting.
     cancelChange(id);
-    // One Nextcloud account has one lock, so its bookmark syncs take turns.
-    const account = profile.backend === "nextcloud" && profile.folder ? JSON.stringify(accountScope(profile)) : null;
-    const turn = accounts.get(account) ?? Promise.resolve();
+    const key = turnKey(profile);
+    const turn = turns.get(key) ?? Promise.resolve();
     const task = turn.then(() => run(profile, list.filter(item => item !== profile), approval)).then(async status => {
       // A change during a sync is usually its own write. It was the user's if the sync failed or the folder differs from what was synced.
       if (changedWhileSyncing.delete(id) && (status.error || await unsynced(profile))) syncSoon(id);
@@ -323,12 +342,8 @@ async function startSync(id, { scheduled = false, changed = false, approval } = 
       await updateBadge();
     });
     running.set(id, task);
-    if (account) {
-      const settled = task.catch(() => {});
-      accounts.set(account, settled);
-      settled.then(() => { if (accounts.get(account) === settled) accounts.delete(account); });
-    }
-    // Chromium stops a worker after 30 seconds without an extension API call, and fetch does not count.
+    holdTurn(key, task);
+    // As in keepAwake, for as long as any sync runs.
     keepAlive ??= setInterval(() => api.runtime.getPlatformInfo().catch(() => {}), 20_000);
     return { task };
   });
@@ -340,11 +355,61 @@ function visibleStatus(profile, state) {
     [...(state.backups ?? []), ...(state.backup ? [state.backup] : [])].map(item => item.createdAt);
   return {
     error: state.error, syncedAt: state.syncedAt, review: state.review,
-    hasBackup: backups.length > 0, backups, tabsTruncated: state.tabsTruncated ?? null,
+    hasBackup: backups.length > 0, backups, reviewedBackups: state.reviewedTimes ?? reviewedTimes(state.backups ?? []), tabsTruncated: state.tabsTruncated ?? null,
     refused: state.refused ?? [],
     bookmarks: state.bookmarkCount ?? null, tabsPublished: state.tabsPublished ?? null,
     devices: canPull(profile.direction) && profile.tabMode !== "off" ? state.devices : [],
   };
+}
+
+// Plans the next sync of a saved profile without writing, storing, or reporting anything.
+async function preview(id) {
+  const { task } = await enqueue(async () => {
+    const list = await profiles();
+    const profile = list.find(item => item.id === id);
+    if (!profile) throw new Error("This profile was removed.");
+    if (!profile.folder) throw new Error("This profile does not sync bookmarks.");
+    const key = turnKey(profile);
+    const task = keepAwake((turns.get(key) ?? Promise.resolve()).then(async () =>
+      previewSync(api, profile, await readState(id), await device(), undefined, list.filter(item => item !== profile))));
+    holdTurn(key, task);
+    return { task };
+  });
+  return task;
+}
+
+// Counts what a backup would add to the browser folder. With `apply`, adds it if `token` still names that plan.
+// Run this in the queue, so that no sync starts.
+async function restore({ id, createdAt, apply = false, token }) {
+  if (typeof id !== "string" || !Number.isFinite(createdAt) || typeof apply !== "boolean" ||
+      (apply && (typeof token !== "string" || !/^[a-f0-9]{64}$/.test(token)))) throw new Error("Invalid restore request.");
+  await Promise.allSettled([running.get(id)]);
+  const profile = (await profiles()).find(item => item.id === id);
+  if (!profile) throw new Error("This profile was removed.");
+  if (!profile.folder) throw new Error("Choose a browser bookmark folder before restoring a backup.");
+  if (!canPush(profile.direction)) {
+    throw new Error("A receive-only profile mirrors the server, so its next sync would remove the restored bookmarks.");
+  }
+  await migrateState(id);
+  const state = await readState(id);
+  const backup = state.backups.find(item => item.createdAt === createdAt);
+  if (!backup) throw new Error("This bookmark backup is no longer available.");
+  if (state.review) throw new Error("A bookmark deletion is waiting for your review. Resolve it before restoring a backup.");
+  // Finishing an interrupted sync could repeat its deletions.
+  if (state.pending) throw new Error("The last sync did not finish. Press Sync now, then restore the backup.");
+  const plan = planRestore(await new BrowserBookmarks(api.bookmarks).read(profile.folder), backup);
+  const { bookmarks, folders } = plan;
+  const current = await planToken([id, ...bookmarkScope(profile), profile.direction, createdAt, additions(profile.folder, plan.tree)]);
+  if (apply && token !== current) {
+    throw new Error("The folder, the backup, or this profile has changed since you opened this dialog. Open Restore again to review the current changes.");
+  }
+  if (apply && bookmarks.length) {
+    const base = state.base && forgetRestored(state.base, bookmarks);
+    if (!treeEqual(base, state.base)) await api.storage.local.set(stateChanges(id, state, { ...state, base }));
+    // The new bookmarks are ordinary changes, so their events start the next sync.
+    await writeRestore(api.bookmarks, profile.folder, plan);
+  }
+  return { token: current, folder: profile.folder, bookmarks: bookmarks.length, folders, items: bookmarks.slice(0, 100).map(({ title, url }) => ({ title, url })) };
 }
 
 async function findFolders(input) {
@@ -362,8 +427,38 @@ async function findFolders(input) {
   return { folders, truncated: paths.size > folders.length };
 }
 
+// Tests the settings in the form without saving them. A newly granted origin is kept until the next save, as in findFolders.
+async function checkConnection(input) {
+  const profile = connectionProfile(input, (await profiles()).find(item => item.id === input?.id));
+  if (!await api.permissions.contains({ origins: profileOrigins(profile) })) {
+    throw new Error("Grant access to the configured backend before testing.");
+  }
+  // Like a sync, a slow test must outlive the worker limit to remove its temporary file.
+  const test = keepAwake(testConnection(profile));
+  if (profile.backend === "nextcloud" && profile.usesBookmarks) {
+    const account = JSON.stringify(accountScope(profile));
+    // During a sync the test reports the held lock instead of waiting.
+    if (!turns.has(account)) holdTurn(account, test);
+  }
+  return test;
+}
+
+// Leaves the browser time to connect to the network and restore its tabs before the first sync.
+const startupDelay = 10_000;
+function syncAtStartup() {
+  setTimeout(async () => {
+    try {
+      for (const { id, paused } of await profiles()) {
+        if (!paused) startSync(id, { scheduled: true }).catch(console.error);
+      }
+    } catch (error) {
+      console.error(error);
+    }
+  }, startupDelay);
+}
+
 api.runtime.onInstalled.addListener(() => enqueue(restoreSchedules).catch(console.error));
-api.runtime.onStartup.addListener(() => enqueue(restoreSchedules).catch(console.error));
+api.runtime.onStartup.addListener(() => enqueue(restoreSchedules).then(syncAtStartup).catch(console.error));
 api.alarms.onAlarm.addListener(alarm => {
   if (alarm.name.startsWith(prefix)) {
     startSync(alarm.name.slice(prefix.length), { scheduled: true }).catch(console.error);
@@ -374,7 +469,8 @@ api.alarms.onAlarm.addListener(alarm => {
 const changeDelay = 5000;
 const changeTimers = new Map();
 const changedWhileSyncing = new Set();
-const accounts = new Map();
+// The last task that later syncs and previews must wait for, by Nextcloud account or profile ID.
+const turns = new Map();
 
 // A receive-only profile would only undo the change, so it waits for its schedule.
 const syncsOnChange = profile => Boolean(profile.folder) && !profile.paused && canPush(profile.direction);
@@ -395,8 +491,9 @@ function syncSoon(id) {
 // Whether the browser folder differs from what the last sync recorded.
 async function unsynced(profile) {
   try {
-    const adapter = new BrowserBookmarks(api.bookmarks, Boolean(api.runtime.getBrowserInfo), profile.backend === "nextcloud");
     const { base, refused = [] } = await readState(profile.id);
+    // The recorded tree tells the adapter which copy of a duplicated URL is the synced one.
+    const adapter = new BrowserBookmarks(api.bookmarks, Boolean(api.runtime.getBrowserInfo), profile.backend === "nextcloud", base);
     return !treeEqual(plain(excludeUrls(await adapter.read(profile.folder), refused)), base ?? []);
   } catch {
     return false;
@@ -446,6 +543,7 @@ async function view(settings) {
 async function handle(message) {
   if (!message || typeof message.type !== "string") throw new Error("Invalid Quill action.");
   if (message.type === "findFolders") return findFolders(message.profile);
+  if (message.type === "testConnection") return checkConnection(message.profile);
   if (message.type === "view") return view(message.settings === true);
   if (message.type === "sync") {
     if (typeof message.id !== "string" ||
@@ -454,6 +552,10 @@ async function handle(message) {
     }
     return startSync(message.id, { approval: message.approval });
   }
+  if (message.type === "preview") {
+    if (typeof message.id !== "string") throw new Error("Invalid profile ID.");
+    return preview(message.id);
+  }
   if (message.type === "backup") {
     if (typeof message.id !== "string") throw new Error("Invalid profile ID.");
     const { createdAt } = message;
@@ -461,6 +563,7 @@ async function handle(message) {
     const { backups } = await readState(message.id);
     return (createdAt === undefined ? backups[0] : backups.find(item => item.createdAt === createdAt)) ?? null;
   }
+  if (message.type === "restore") return enqueue(() => restore(message));
   return enqueue(async () => {
     if (message.type === "device") {
       if (typeof message.name !== "string") throw new Error("Invalid device name.");

@@ -268,6 +268,10 @@ input[type=checkbox] { width: 17px; height: 17px; margin: 0; accent-color: var(-
 .notice.error { background: var(--danger-tint); border-color: var(--danger-line); }
 .secondary-row { margin: 8px 0 5px; justify-content: start; flex-wrap: wrap; }
 .secondary-row select { width: auto; max-width: 100%; }
+.check-results { list-style: none; margin: 6px 0 0; padding: 0; }
+.check-results li { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 0 12px; align-items: start; border-top: 1px solid var(--line); padding: 8px 0; }
+.check-results .pill { justify-self: start; }
+.check-results h3 { line-height: 1.6; }
 .picker-list { max-height: 200px; overflow: auto; margin: 7px 0; }
 .choice { padding: 6px 2px; font-weight: 450; }
 .choice span { overflow-wrap: anywhere; }
@@ -284,11 +288,13 @@ dialog p { margin: 8px 0 16px; }
 dialog .inline { justify-content: end; }
 dialog::backdrop { background: var(--backdrop); }
 .tab-panel h2 { margin-bottom: 8px; }
-#review-count { margin-bottom: 10px; }
+#review-count, #review-items { margin-bottom: 10px; }
+#review-items .tab-list { max-height: 360px; }
+.change-side { margin-top: 14px; }
 .snapshot { border-top: 1px solid var(--line); margin-top: 7px; padding-top: 7px; }
 .snapshot summary { font-weight: 650; overflow-wrap: anywhere; }
 .snapshot p { margin: 4px 0; }
-.tab-list { list-style: none; padding: 0; margin: 3px 0 0; max-height: 240px; overflow: auto; }
+.tab-list { list-style: none; padding: 0; margin: 3px 0 0; max-height: 240px; overflow: auto; overflow-wrap: anywhere; }
 .tab-list li { display: grid; border-top: 1px solid var(--line); padding: 5px 0; }
 .tab-open {
   text-align: left;

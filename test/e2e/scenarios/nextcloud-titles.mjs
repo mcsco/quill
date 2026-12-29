@@ -49,4 +49,24 @@ export default async function (t) {
   const expected = [["Left", ["Server title"]], ["Right", ["Server title"]]];
   t.equal(both(await a.bookmarks(folder2)), expected, "first sync: both browser copies take the server title");
   t.equal(both(cloud.dump(remote2)), expected, "first sync: the server title is unchanged");
+
+  // A send-only profile leaves the title of a bookmark elsewhere in the account alone until the browser bookmark is renamed.
+  const shared = "https://shared.example/";
+  const outside = cloud.addFolder("-1", "Outside");
+  cloud.addBookmark(shared, "Outside title", [outside]);
+  const remote3 = cloud.addFolder("-1", "Third");
+  const folder3 = await a.addFolder("Send only");
+  const sent = await a.addBookmark(folder3, "Browser title", shared);
+  await a.saveProfile({ ...nextcloudProfile(t, "Send only", folder3, remote3), direction: "push" });
+  for (const what of ["first", "second"]) {
+    const from = t.server.requests.length;
+    t.equal(await a.sync(), OK, `send only: ${what} sync`);
+    t.equal([cloud.dump(outside), cloud.dump(remote3)], [[{ title: "Outside title", url: shared }], [{ title: "Outside title", url: shared }]],
+      `send only: the ${what} sync keeps the server title`);
+    t.equal(await a.bookmarks(folder3), [{ title: "Browser title", url: shared }], `send only: the ${what} sync keeps the browser title`);
+    if (what === "second") t.equal(mutations(t, from), [], "send only: the second sync makes no mutating request");
+  }
+  await a.updateBookmark(sent, { title: "Edited" });
+  t.equal(await a.sync(), OK, "send only: sync with the rename");
+  t.equal(cloud.dump(outside), [{ title: "Edited", url: shared }], "send only: a later rename is sent");
 }

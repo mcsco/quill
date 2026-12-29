@@ -15,7 +15,8 @@ export default async function (t) {
   await a.saveProfile({ name: "Keep alive", backend: "nextcloud", url: t.server.origin, username: USER, password: PASSWORD,
     folder, remoteFolder: remote, interval: 1 });
   t.server.requests.length = 0;
-  t.server.intercept = () => sleep(1000);
+  // Slow enough that four requests at a time take over 60 s, and done early enough before the next alarm for the worker to go idle.
+  t.server.intercept = () => sleep(1600);
   await a.closeSettings();
   await a.detach();
 

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { syncProfile, tabSnapshots } from "../extension/sync.js";
+import { setTimeout as delay } from "node:timers/promises";
+import { previewSync, syncProfile, tabSnapshots } from "../extension/sync.js";
 import { WebDAV, decodeFile, encodeFile } from "../extension/storage.js";
 import { endpoint, freshSnapshot, mergeTrees, originPattern, snapshotLifetime, validateProfile } from "../extension/model.js";
 import { BrowserBookmarks, NextcloudBookmarks, checkBrowserScope, checkNextcloudScope, checkRemovals, reconcile, supportedByNextcloud } from "../extension/bookmarks.js";
@@ -776,11 +777,15 @@ test("a bookmark with an over-long URL stays local and does not block its folder
 });
 
 // Stateful Bookmarks REST v2 fake: one bookmark per URL, with memberships in any number of folders.
-function cloud(initial = []) {
+function cloud(initial = [], latency = 0) {
   let count = 10;
   let writes = 0;
+  let active = 0;
+  let peak = 0;
+  const requests = [];
   const links = new Map();
-  const folders = new Map([["10", []]]);
+  // Folder 20 is outside the profile's folder 10.
+  const folders = new Map([["10", []], ["20", []]]);
   const refusals = new Map();
   const byUrl = url => [...links.values()].find(link => link.url === url);
   function addLink({ url, title }, parents) {
@@ -817,45 +822,61 @@ function cloud(initial = []) {
     assert(index >= 0, "the item is not in this folder");
     folders.get(parent).splice(index, 1);
   };
+  async function answer(address, init) {
+    const { pathname, searchParams } = new URL(address);
+    const path = pathname.split("/rest/v2/")[1];
+    const [kind, id, action, link] = path.split("/");
+    const body = init.body && JSON.parse(init.body);
+    const reply = (fields = {}) => Response.json({ status: "success", ...fields });
+    if (kind === "lock") return reply();
+    if (init.method !== "GET") writes++;
+    const refusal = kind === "bookmark" && refusals.get(`${init.method} ${body?.url ?? searchParams.get("url")}`);
+    if (refusal) return Response.json({ status: "error", data: [refusal[1]] }, { status: refusal[0] });
+    switch (`${init.method} ${kind}${action ? `/${action}` : ""}`) {
+      case "GET folder/children": return reply({ data: list(id, searchParams.has("layers")) });
+      case "GET bookmark": return reply({ data: [byUrl(searchParams.get("url"))].filter(Boolean) });
+      case "POST bookmark": return reply({ item: addLink(body, body.folders) });
+      case "PUT bookmark": return reply({ item: Object.assign(links.get(id), body) });
+      case "POST folder": return reply({ item: addFolder(body.title, body.parent_folder) });
+      case "DELETE folder":
+        for (const [parent, items] of folders) if (items.some(item => item.type === "folder" && String(item.id) === id)) drop(parent, "folder", id);
+        return reply();
+      case "POST folder/bookmarks":
+        assert(!folders.get(id).some(item => item.type === "bookmark" && String(item.id) === link), "already in this folder");
+        folders.get(id).push({ type: "bookmark", id: Number(link) });
+        return reply();
+      case "DELETE folder/bookmarks": drop(id, "bookmark", link); return reply();
+      case "PATCH folder/childorder": {
+        const items = folders.get(id);
+        assert.equal(body.data.length, items.length);
+        folders.set(id, body.data.map(next => items.find(item => item.type === next.type && String(item.id) === String(next.id))));
+        return reply();
+      }
+      default: return assert.fail(`Unexpected Nextcloud request ${init.method} ${path}`);
+    }
+  }
   return {
-    tree,
+    tree, requests,
     get writes() { return writes; },
+    get active() { return active; },
+    get peak() { return peak; },
     rename(url, title) { byUrl(url).title = title; },
+    addOutside(nodes) { setup(nodes, 20); },
+    detach(url) { drop("10", "bookmark", String(byUrl(url).id)); },
+    // The title of every URL in the account.
+    titles: () => new Map([...links.values()].map(link => [link.url, link.title])),
     // Answers a lookup (GET) or creation (POST) of this URL with an error.
     refuse(url, method, status, message) { refusals.set(`${method} ${url}`, [status, message]); },
     accept() { refusals.clear(); },
-    replace(nodes) { folders.clear(); folders.set("10", []); links.clear(); setup(nodes, 10); },
+    replace(nodes) { folders.clear(); folders.set("10", []).set("20", []); links.clear(); setup(nodes, 10); },
     fetch: async (address, init) => {
-      const { pathname, searchParams } = new URL(address);
-      const path = pathname.split("/rest/v2/")[1];
-      const [kind, id, action, link] = path.split("/");
-      const body = init.body && JSON.parse(init.body);
-      const reply = (fields = {}) => Response.json({ status: "success", ...fields });
-      if (kind === "lock") return reply();
-      if (init.method !== "GET") writes++;
-      const refusal = kind === "bookmark" && refusals.get(`${init.method} ${body?.url ?? searchParams.get("url")}`);
-      if (refusal) return Response.json({ status: "error", data: [refusal[1]] }, { status: refusal[0] });
-      switch (`${init.method} ${kind}${action ? `/${action}` : ""}`) {
-        case "GET folder/children": return reply({ data: list(id, searchParams.has("layers")) });
-        case "GET bookmark": return reply({ data: [byUrl(searchParams.get("url"))].filter(Boolean) });
-        case "POST bookmark": return reply({ item: addLink(body, body.folders) });
-        case "PUT bookmark": return reply({ item: Object.assign(links.get(id), body) });
-        case "POST folder": return reply({ item: addFolder(body.title, body.parent_folder) });
-        case "DELETE folder":
-          for (const [parent, items] of folders) if (items.some(item => item.type === "folder" && String(item.id) === id)) drop(parent, "folder", id);
-          return reply();
-        case "POST folder/bookmarks":
-          assert(!folders.get(id).some(item => item.type === "bookmark" && String(item.id) === link), "already in this folder");
-          folders.get(id).push({ type: "bookmark", id: Number(link) });
-          return reply();
-        case "DELETE folder/bookmarks": drop(id, "bookmark", link); return reply();
-        case "PATCH folder/childorder": {
-          const items = folders.get(id);
-          assert.equal(body.data.length, items.length);
-          folders.set(id, body.data.map(next => items.find(item => item.type === next.type && String(item.id) === String(next.id))));
-          return reply();
-        }
-        default: return assert.fail(`Unexpected Nextcloud request ${init.method} ${path}`);
+      requests.push(`${init.method} ${address.split("/rest/v2/")[1]}`);
+      peak = Math.max(peak, ++active);
+      try {
+        if (latency) await delay(latency);
+        return await answer(address, init);
+      } finally {
+        active--;
       }
     },
   };
@@ -867,7 +888,7 @@ const nextcloudProfile = direction => validateProfile({
 
 function nextcloudClient(initial, server, direction = "both", firefox = false) {
   const client = browser(initial, [], firefox);
-  const profile = nextcloudProfile(direction);
+  let profile = nextcloudProfile(direction);
   let writes = 0;
   let state = {};
   for (const name of ["create", "remove", "update", "move"]) {
@@ -888,6 +909,8 @@ function nextcloudClient(initial, server, direction = "both", firefox = false) {
     },
     get writes() { return writes; },
     get state() { return state; },
+    setState(next) { state = next; },
+    setDirection(next) { profile = nextcloudProfile(next); },
   };
 }
 
@@ -1227,4 +1250,878 @@ test("a refusal during a reviewed deletion keeps one backup and still asks about
   assert.deepEqual(server.tree(), [bookmark("a")]);
   assert.deepEqual(client.contents(), [bookmark("a"), refused]);
   for (const node of many("old", 6)) assert(client.state.backups.some(backup => backup.server.some(item => item.url === node.url)));
+});
+
+const nested = () => [
+  ...many("top", 12),
+  folder("Work", [...many("work", 9), folder("Deep", many("deep", 11)), bookmark("last")]),
+  bookmark("between"),
+  folder("Home", many("home", 10)),
+];
+const countRequests = (server, prefix) => server.requests.filter(line => line.startsWith(prefix)).length;
+
+test("many new Nextcloud bookmarks are created a few at a time in the right folders and order", async t => {
+  for (const direction of ["both", "push"]) {
+    const latency = 10;
+    const server = cloud([], latency);
+    const client = nextcloudClient(nested(), server, direction);
+    const start = performance.now();
+    await client.sync();
+    const elapsed = performance.now() - start;
+    assert.deepEqual(server.tree(), nested());
+    assert.deepEqual(client.contents(), nested());
+    assert.equal(server.peak, 4);
+    assert.equal(countRequests(server, "GET bookmark?"), 44);
+    assert.equal(countRequests(server, "POST bookmark"), 44);
+    assert.equal(countRequests(server, "PATCH"), 4);
+    // One request at a time would need at least this long.
+    const sequential = server.requests.length * latency;
+    t.diagnostic(`${direction}: ${server.requests.length} requests in ${Math.round(elapsed)} ms, ${sequential} ms one at a time`);
+    assert(elapsed < sequential * 0.8);
+    await client.settled();
+    const other = nextcloudClient([], server);
+    await other.sync();
+    assert.deepEqual(other.contents(), nested());
+  }
+});
+
+test("a URL added to several folders in one sync becomes one Nextcloud bookmark", async () => {
+  const shared = bookmark("shared");
+  const initial = [shared, folder("Left", [shared, bookmark("a")]), folder("Right", [bookmark("b"), shared])];
+  // The cloud rejects a second bookmark with the same URL.
+  const server = cloud([], 2);
+  const client = nextcloudClient(initial, server);
+  await client.sync();
+  assert.deepEqual(server.tree(), initial);
+  assert.equal(countRequests(server, `GET bookmark?url=${encodeURIComponent(shared.url)}`), 1);
+  assert.equal(countRequests(server, "POST bookmark"), 3);
+  assert.equal(server.requests.filter(line => /^POST folder\/\d+\/bookmarks\//.test(line)).length, 2);
+  await client.settled();
+});
+
+test("a failure among concurrent Nextcloud requests stops the sync, and later syncs converge", async () => {
+  const errors = [["GET", 400, "Failed to parse URL"], ["POST", 400, "Invalid URL"], ["GET", 500, ""], ["POST", 500, ""],
+    ["GET", 401, ""], ["POST", 423, ""], ["POST", 429, ""]];
+  for (const [method, status, message] of errors) {
+    const failing = bookmark("work4");
+    const server = cloud([], 2);
+    server.refuse(failing.url, method, status, message);
+    const client = nextcloudClient(nested(), server);
+    await assert.rejects(client.sync(), new RegExp(`Bookmark: ${failing.url}$`));
+    assert.equal(server.active, 0);
+    // The 16 bookmarks before it, itself, and at most three in flight with it.
+    assert(countRequests(server, "GET bookmark?") <= 20);
+    assert.equal(countRequests(server, "PATCH"), 0);
+    assert.equal(server.requests.at(-1), "DELETE lock");
+    assert.deepEqual(client.state.refused ?? [], status === 400 ? [failing.url] : []);
+    if (status !== 400) server.accept();
+    await client.sync();
+    const drop = nodes => nodes.filter(node => status !== 400 || node.url !== failing.url)
+      .map(node => node.children ? folder(node.title, drop(node.children)) : node);
+    assert.deepEqual(server.tree(), drop(nested()));
+    assert.deepEqual(client.contents(), nested());
+    await client.settled();
+  }
+});
+
+test("no Nextcloud request starts after another one failed", async () => {
+  const server = cloud([], 2);
+  let failed = false;
+  const late = [];
+  const client = nextcloudClient(many("item", 20), { ...server, fetch: async (url, init) => {
+    if (failed) late.push(`${init.method} ${url.split("/rest/v2/")[1]}`);
+    if (init.method === "GET" && url.includes("item6&")) {
+      failed = true;
+      return new Response(null, { status: 503 });
+    }
+    return server.fetch(url, init);
+  } });
+  await assert.rejects(client.sync(), /HTTP 503\. Bookmark: .*item6$/);
+  assert.deepEqual(late, ["DELETE lock"]);
+  assert.equal(server.active, 0);
+});
+
+test("concurrent Nextcloud writes wait for one recovery journal", async () => {
+  const profile = nextcloudProfile("both");
+  const run = async server => {
+    const saved = [];
+    let state = {};
+    const checkpoint = async next => {
+      const writes = server.writes;
+      await delay(5);
+      assert.equal(server.writes, writes, "a write was sent while the journal was being saved");
+      state = next;
+      saved.push({ pending: Boolean(next.pending), writes });
+    };
+    const sync = syncProfile(browser(many("item", 10)), profile, state, deviceA, server.fetch, { checkpoint });
+    return { sync, saved, state: () => state };
+  };
+  const server = cloud([], 1);
+  const good = await run(server);
+  await good.sync;
+  assert.equal(server.peak, 4);
+  assert.deepEqual(good.saved, [{ pending: true, writes: 0 }, { pending: false, writes: 11 }]);
+
+  // The first write is rejected before any other is sent, so the journal can be undone.
+  const denied = cloud([], 1);
+  denied.refuse(bookmark("item0").url, "POST", 403, "");
+  const bad = await run(denied);
+  await assert.rejects(bad.sync, /denied access/);
+  assert.equal(denied.writes, 1);
+  assert.deepEqual(bad.saved, [{ pending: true, writes: 0 }, { pending: false, writes: 1 }]);
+  assert.equal(bad.state().pending, null);
+});
+
+test("the backup of a reviewed deletion outlives later small deletions", async () => {
+  const profile = validateProfile(options);
+  const storage = dav();
+  const client = browser(many("item", 40));
+  let state = {};
+  const sync = async (approval, fetcher = storage.fetch) => {
+    state = await syncProfile(client, profile, state, deviceA, fetcher, { approval, checkpoint: next => { state = next; } });
+  };
+  const remove = async count => {
+    for (const node of client.root.children.slice(0, count)) await client.bookmarks.remove(node.id);
+  };
+  const sizes = () => state.backups.map(item => `${item.server.length}${item.reviewed ? " reviewed" : ""}`);
+  await sync();
+  await remove(20);
+  await assert.rejects(sync(), /remove many/);
+  await sync(state.review.token);
+  assert.deepEqual(sizes(), ["40 reviewed"]);
+  for (let count = 0; count < 6; count++) {
+    await remove(1);
+    await sync();
+  }
+  assert.deepEqual(sizes(), ["15", "16", "17", "18", "40 reviewed"]);
+
+  // A rejected write puts back the backup that its own backup pushed out.
+  await remove(1);
+  const failing = code => async (url, init) => init.method === "PUT" ? new Response(null, { status: code }) : storage.fetch(url, init);
+  await assert.rejects(sync(undefined, failing(403)), /denied access/);
+  assert.deepEqual(sizes(), ["15", "16", "17", "18", "40 reviewed"]);
+  await sync();
+  assert.deepEqual(sizes(), ["14", "15", "16", "17", "40 reviewed"]);
+
+  // The flag also survives an uncertain reviewed write, whose retry needs its own approval.
+  await remove(7);
+  await assert.rejects(sync(), /remove many/);
+  await assert.rejects(sync(state.review.token, failing(500)), /HTTP 500/);
+  assert.deepEqual(sizes(), ["13 reviewed", "14", "15", "16", "40 reviewed"]);
+});
+
+test("with only reviewed backups, a new small one replaces the oldest", async () => {
+  const profile = validateProfile(options);
+  const storage = dav();
+  const client = browser(many("item", 3));
+  const old = (createdAt, reviewed) => ({ createdAt, browser: [], server: [], ...(reviewed && { reviewed }) });
+  let state = await syncProfile(client, profile, { backups: [5, 4, 3, 2, 1].map(time => old(time, true)) }, deviceA, storage.fetch);
+  const times = () => state.backups.slice(1).map(item => item.createdAt);
+  for (let count = 0; count < 2; count++) {
+    await client.bookmarks.remove(client.root.children[0].id);
+    state = await syncProfile(client, profile, state, deviceA, storage.fetch);
+    assert.equal(state.backups[0].server.length, 3 - count);
+    assert(!state.backups[0].reviewed);
+    assert.deepEqual(times(), [5, 4, 3, 2]);
+  }
+  state.backups = [old(5), old(4, true), old(3), old(2, true), old(1)];
+  state = await syncProfile(client, profile, { ...state, backup: old(0) }, deviceA, storage.fetch);
+  assert.deepEqual(state.backups.map(item => item.createdAt), [5, 4, 3, 2, 1]);
+});
+
+test("a reviewed retry marks the backup it adds or reuses", async () => {
+  for (const added of [0, 5]) {
+    const storage = dav();
+    const sender = browser(many("item", 9));
+    const profile = validateProfile(options);
+    const sent = await syncProfile(sender, profile, {}, deviceA, storage.fetch);
+    const target = receiver(many("item", 9), storage);
+    // Four of nine removals need no review. The retry has to remove more, so it does.
+    for (const node of sender.root.children.slice(0, 4)) await sender.bookmarks.remove(node.id);
+    const next = await syncProfile(sender, profile, sent, deviceA, storage.fetch);
+    target.failAfter(0);
+    await assert.rejects(target.sync(), /interrupted/);
+    assert.deepEqual(target.state.backups.map(item => Boolean(item.reviewed)), [false]);
+    for (const node of sender.root.children.slice(0, 3)) await sender.bookmarks.remove(node.id);
+    await syncProfile(sender, profile, next, deviceA, storage.fetch);
+    for (const node of many("new", added)) await target.client.bookmarks.create({ parentId: "folder", ...node });
+    target.failAfter(1);
+    await assert.rejects(target.sync(), /remove many/);
+    await assert.rejects(target.sync(target.state.review.token), /interrupted/);
+    assert.deepEqual(target.state.backups.map(item => Boolean(item.reviewed)), added ? [true, false] : [true]);
+    target.failAfter(Infinity);
+    await assert.rejects(target.sync(), /remove many/);
+    await target.sync(target.state.review.token);
+    assert.equal(target.client.root.children.length, 2);
+    assert.deepEqual(target.state.backups.map(item => Boolean(item.reviewed)), added ? [true, false] : [true]);
+  }
+});
+
+const addFirst = async (client, node, parentId = "folder") => {
+  const { id } = await client.bookmarks.create({ parentId, ...node });
+  await client.bookmarks.move(id, { parentId, index: 0 });
+  return id;
+};
+const moveInto = (id, from, to) => {
+  const node = from.children.splice(from.children.findIndex(item => item.id === id), 1)[0];
+  to.children.push({ ...node, parentId: to.id });
+};
+
+test("a new copy placed before the synced bookmark does not replace it", async () => {
+  for (const firefox of [false, true]) {
+    for (const direction of ["both", "push", "pull"]) {
+      for (const nested of [false, true]) {
+        const wrap = nodes => nested ? [folder("Work", nodes)] : nodes;
+        const server = cloud(wrap([bookmark("a"), bookmark("b")]));
+        const client = nextcloudClient(wrap([bookmark("a"), bookmark("b")]), server, direction, firefox);
+        await client.sync();
+        const parent = nested ? client.root.children[0] : client.root;
+        const [original] = parent.children;
+        await addFirst(client, bookmark("a", "Copy"), parent.id);
+        await client.settled();
+        await client.settled();
+        assert.deepEqual(server.tree(), wrap([bookmark("a"), bookmark("b")]));
+        assert.deepEqual(client.contents(), wrap([bookmark("a", "Copy"), bookmark("a"), bookmark("b")]));
+
+        // Later edits on either side still concern the original, and the copy is still an extra one.
+        if (direction !== "pull") {
+          await client.bookmarks.update(original.id, { title: "Edited" });
+          await client.sync();
+          assert.deepEqual(server.tree(), wrap([bookmark("a", "Edited"), bookmark("b")]));
+        }
+        if (direction !== "push") {
+          server.replace(wrap([bookmark("b"), bookmark("a", "Server")]));
+          await client.sync();
+          assert.deepEqual(client.contents(), wrap([bookmark("a", "Copy"), bookmark("b"), bookmark("a", "Server")]));
+          server.replace(wrap([bookmark("b")]));
+          await assert.rejects(client.sync(), /has duplicates/);
+        }
+      }
+    }
+  }
+});
+
+test("a rename and a new copy placed first in one sync keep the renamed bookmark", async () => {
+  const server = cloud();
+  const client = nextcloudClient([bookmark("a")], server);
+  await client.sync();
+  await client.bookmarks.update(client.root.children[0].id, { title: "Edited" });
+  await addFirst(client, bookmark("a"));
+  await client.sync();
+  assert.deepEqual(server.tree(), [bookmark("a", "Edited")]);
+  assert.deepEqual(client.contents(), [bookmark("a"), bookmark("a", "Edited")]);
+  await client.settled();
+});
+
+test("bookmarks and folders that a sync creates in the browser are remembered too", async () => {
+  const server = cloud([folder("Work", [bookmark("a")]), bookmark("b")]);
+  const client = nextcloudClient([], server);
+  await client.sync();
+  await addFirst(client, bookmark("a", "Copy"), client.root.children[0].id);
+  await addFirst(client, bookmark("b", "Copy"));
+  await client.settled();
+  assert.deepEqual(server.tree(), [folder("Work", [bookmark("a")]), bookmark("b")]);
+});
+
+test("the first remaining copy takes over when the synced one is deleted or moved away", async () => {
+  for (const deleted of [true, false]) {
+    const server = cloud();
+    const client = nextcloudClient([bookmark("a"), folder("Other", [bookmark("a")])], server);
+    await client.sync();
+    const [original, other] = client.root.children;
+    const kept = other.children[0].id;
+    await addFirst(client, bookmark("a", "Second"));
+    await addFirst(client, bookmark("a", "First"));
+    await client.settled();
+    if (deleted) await client.bookmarks.remove(original.id);
+    else moveInto(original.id, client.root, client.root.children.find(node => node.children));
+    await client.sync();
+    // The copy that took over counts as a rename, so its title is the URL's title everywhere.
+    assert.deepEqual(server.tree(), [bookmark("a", "First"), folder("Other", [bookmark("a", "First")])]);
+    assert.deepEqual(client.contents(), [bookmark("a", "First"), bookmark("a", "Second"),
+      folder("Other", [bookmark("a", "First"), ...(deleted ? [] : [bookmark("a")])])]);
+    assert.equal(client.root.children[2].children[0].id, kept);
+    await client.settled();
+    await addFirst(client, bookmark("a", "Third"));
+    await client.settled();
+  }
+});
+
+test("each device keeps its own synced copy", async () => {
+  const server = cloud();
+  const a = nextcloudClient([bookmark("a")], server);
+  const b = nextcloudClient([bookmark("x"), bookmark("a")], server);
+  await a.sync();
+  await b.sync();
+  await a.sync();
+  const names = client => client.root.children.map(node => node.title);
+  await addFirst(a, bookmark("a", "Copy A"));
+  await b.bookmarks.create({ parentId: "folder", ...bookmark("a", "Copy B") });
+  const before = [names(a), names(b)];
+  for (const client of [a, b, a, b]) await client.settled();
+  assert.deepEqual([names(a), names(b)], before);
+  server.rename(bookmark("a").url, "Server");
+  await a.sync();
+  await b.sync();
+  assert.deepEqual([names(a), names(b)], before.map(list => list.map(name => name === "a" ? "Server" : name)));
+});
+
+test("remembered browser IDs follow the synced bookmarks and are saved only when they change", async () => {
+  const server = cloud();
+  const client = nextcloudClient([bookmark("a"), folder("Work", [bookmark("b")])], server);
+  await client.sync();
+  const ids = nodes => nodes.flatMap(node => [node.id, ...ids(node.children ?? [])]);
+  assert.deepEqual(ids(client.state.base), ["1", "2", "3"]);
+  const fields = Object.keys(client.state);
+
+  const copy = await addFirst(client, bookmark("a"));
+  const { base } = client.state;
+  await client.settled();
+  assert.equal(client.state.base, base);
+  await client.bookmarks.remove("1");
+  // The trees are equal, but another bookmark is the synced one now.
+  await client.settled();
+  assert.deepEqual(ids(client.state.base), [copy, "2", "3"]);
+  assert.deepEqual(Object.keys(client.state), fields);
+
+  // Chromium returns stored objects with sorted keys, and an older version stored no IDs.
+  const profile = nextcloudProfile("both");
+  const sorted = nodes => nodes.map(({ children, id, title, url }) => children ? { children: sorted(children), id, title } : { id, title, url });
+  for (const [stored, saves] of [[sorted(client.state.base), 0], [client.contents(), 1]]) {
+    let count = 0;
+    const result = await syncProfile(client, profile, { ...client.state, base: stored }, deviceA, server.fetch, { checkpoint: () => { count++; } });
+    assert.equal(count, saves);
+    assert.deepEqual(ids(result.base), [copy, "2", "3"]);
+  }
+});
+
+test("a sync interrupted before its state is saved keeps the synced copy", async () => {
+  for (const firefox of [false, true]) {
+    for (let failAfter = 1, interrupted = true; interrupted; failAfter++) {
+      const server = cloud([..."abc"].map(name => bookmark(name)));
+      const client = nextcloudClient([..."abc"].map(name => bookmark(name)), server, "both", firefox);
+      await client.sync();
+      const original = client.root.children[0].id;
+      await addFirst(client, bookmark("a", "Copy"));
+      await client.bookmarks.create({ parentId: "folder", ...bookmark("a", "Copy 2") });
+      server.replace([bookmark("c"), bookmark("b", "Server b"), bookmark("a", "Server a")]);
+      const originals = { move: client.bookmarks.move, update: client.bookmarks.update };
+      let calls = 0;
+      for (const [name, call] of Object.entries(originals)) {
+        client.bookmarks[name] = async (...args) => {
+          await call(...args);
+          if (++calls === failAfter) throw new Error("interrupted");
+        };
+      }
+      interrupted = await client.sync().then(() => false, error => {
+        assert.equal(error.message, "interrupted");
+        return true;
+      });
+      Object.assign(client.bookmarks, originals);
+      await client.sync();
+      assert.equal(client.root.children.find(node => node.id === original).title, "Server a");
+      assert.deepEqual(client.contents().map(node => node.title).filter(title => title.startsWith("Copy")).sort(), ["Copy", "Copy 2"]);
+      assert.deepEqual(server.tree().map(node => node.title).sort(), ["Server a", "Server b", "c"]);
+      await client.settled();
+    }
+  }
+});
+
+test("WebDAV state holds no browser IDs", async () => {
+  const state = await syncProfile(browser([bookmark("a"), bookmark("a", "Copy")]), validateProfile(options), {}, deviceA, dav().fetch);
+  assert.deepEqual(state.base, [bookmark("a"), bookmark("a", "Copy")]);
+});
+
+const rows = (nodes, path = []) => nodes.flatMap(node => node.children ? rows(node.children, [...path, node.title])
+  : [JSON.stringify([path, node.title, node.url])]);
+const contents = nodes => nodes.map(({ title, url, children }) => children ? folder(title, contents(children)) : { title, url });
+const davWorld = (initial, storage, direction = "both", more = {}) => ({
+  client: browser(initial), fetch: storage.fetch, state: {}, profile: validateProfile({ ...options, direction, ...more }),
+  server: () => storage.body ? JSON.parse(storage.body).bookmarks ?? [] : [],
+});
+const cloudWorld = (initial, server, direction = "both") => ({
+  client: browser(initial), fetch: server.fetch, state: {}, profile: nextcloudProfile(direction), server: () => server.tree(), account: server.titles,
+});
+const sync = (world, approval) => syncProfile(world.client, world.profile, world.state, deviceA, world.fetch,
+  { approval, checkpoint: next => { world.state = next; } }).then(state => { world.state = state; });
+const totals = side => Object.fromEntries(["added", "removed", "moved", "renamed"].map(name => [name, side[name].total]).filter(([, total]) => total));
+const titles = list => list.items.map(item => item.title);
+
+// Runs a preview and proves that it only reads.
+async function preview(world) {
+  const before = structuredClone([world.state, contents(world.client.root.children), world.server()]);
+  const requests = [];
+  const bookmarks = { ...world.client.bookmarks };
+  for (const name of ["create", "remove", "update", "move"]) bookmarks[name] = () => assert.fail(`the preview called ${name}`);
+  const plan = await previewSync({ ...world.client, bookmarks }, world.profile, world.state, deviceA, (url, init) => {
+    requests.push(init.method);
+    return world.fetch(url, init);
+  });
+  assert(requests.every(method => method === "GET"), requests.join());
+  assert.deepEqual([world.state, contents(world.client.root.children), world.server()], before);
+  return plan;
+}
+
+// The bookmarks of `before` after the changes in the plan, which must all apply to it.
+function applied(before, side) {
+  const result = rows(before);
+  for (const { path, title, url } of [...side.removed.items, ...side.renamed.items.map(item => ({ ...item, title: item.oldTitle })),
+    ...side.moved.items.map(item => ({ ...item, path: item.from, title: item.oldTitle }))]) {
+    const index = result.indexOf(JSON.stringify([path, title, url]));
+    assert(index >= 0, `${title} is not there to change`);
+    result.splice(index, 1);
+  }
+  for (const { path, title, url } of [...side.added.items, ...side.moved.items, ...side.renamed.items]) result.push(JSON.stringify([path, title, url]));
+  return result.sort();
+}
+
+// Runs a preview, then the real sync, and compares what changed with the plan.
+async function agree(world) {
+  const plan = await preview(world);
+  const trees = () => [contents(world.client.root.children), world.server()];
+  const before = trees();
+  const account = world.account?.();
+  if (plan.stop) {
+    await assert.rejects(sync(world), error => error.message === plan.stop);
+    assert.deepEqual(trees(), before);
+    return plan;
+  }
+  if (plan.review) {
+    await assert.rejects(sync(world), /remove many/);
+    // Both reviews name the same plan, and the list holds as many bookmarks as the review counts.
+    assert.equal(world.state.review.token, plan.review.token);
+    assert.deepEqual([plan.browser.removed.total, plan.server.removed.total],
+      [world.state.review.browser.removed, world.state.review.server.removed]);
+  }
+  await sync(world, plan.review?.token);
+  const folders = nodes => nodes.reduce((count, node) => count + (node.children ? 1 + folders(node.children) : 0), 0);
+  for (const [index, side] of [plan.browser, plan.server].entries()) {
+    const after = trees()[index];
+    assert.deepEqual(rows(after).sort(), applied(before[index], side));
+    assert.equal(folders(after) - folders(before[index]), side.folders.added - side.folders.removed);
+    assert.equal(side.order, !side.folders.added && !side.folders.removed && !Object.keys(totals(side)).length &&
+      JSON.stringify(after) !== JSON.stringify(before[index]));
+  }
+  if (account) {
+    // Every title in the account that changed is in one of the lists.
+    const { elsewhere, renamed, moved } = plan.server;
+    const next = new Map([...renamed.items, ...moved.items].map(item => [item.url, item.title]));
+    for (const { url, title, oldTitle } of elsewhere?.items ?? []) {
+      assert.equal(account.get(url), oldTitle);
+      assert.notEqual(title, oldTitle);
+      next.set(url, title);
+    }
+    const now = world.account();
+    for (const [url, title] of account) assert.equal(now.get(url), next.get(url) ?? title, `the title of ${url}`);
+  }
+  const settled = await preview(world);
+  for (const side of [settled.browser, settled.server]) {
+    assert.deepEqual([totals(side), side.folders, side.order], [{}, { added: 0, removed: 0 }, false]);
+  }
+  return plan;
+}
+
+const outsideTitle = "Outside title";
+// A server whose account already has the bookmark "a" outside the synced folder, under another title.
+function elsewhere(more = []) {
+  const server = cloud();
+  server.addOutside([bookmark("a", outsideTitle), ...more]);
+  return server;
+}
+const titleOf = (server, name = "a") => server.titles().get(bookmark(name).url);
+// Stored state comes back as a copy, and Chromium sorts its keys.
+const restart = client => client.setState(JSON.parse(JSON.stringify(client.state, (_, value) =>
+  value && typeof value === "object" && !Array.isArray(value) ? Object.fromEntries(Object.entries(value).sort(([x], [y]) => x < y ? -1 : 1)) : value)));
+
+test("an address already in the Nextcloud account keeps its title, and a new one gets the browser title", async () => {
+  for (const direction of ["both", "push"]) {
+    for (const wrap of [node => [node], node => [folder("Work", [folder("Deep", [node])])]]) {
+      const server = elsewhere();
+      const client = nextcloudClient([...wrap(bookmark("a", "Mine")), bookmark("new", "New title")], server, direction);
+      await client.sync();
+      assert.deepEqual(server.tree("20"), [bookmark("a", outsideTitle)]);
+      assert.deepEqual(server.tree(), [...wrap(bookmark("a", outsideTitle)), bookmark("new", "New title")]);
+      assert.equal(countRequests(server, "PUT"), 0);
+      const kept = direction === "both" ? outsideTitle : "Mine";
+      assert.deepEqual(client.contents(), [...wrap(bookmark("a", kept)), bookmark("new", "New title")]);
+      assert.deepEqual(contents(client.state.base), client.contents());
+      await client.settled();
+      restart(client);
+      await client.settled();
+      assert.equal(countRequests(server, "GET bookmark?"), 2, "each address is looked up once");
+    }
+  }
+});
+
+test("a later rename of a bookmark that kept its Nextcloud title is sent", async () => {
+  for (const direction of ["both", "push"]) {
+    const server = elsewhere();
+    const client = nextcloudClient([bookmark("a", "Mine")], server, direction);
+    await client.sync();
+    restart(client);
+    for (const title of ["Edited", "Mine", "Edited again"]) {
+      await client.bookmarks.update(client.root.children[0].id, { title });
+      await client.sync();
+      assert.deepEqual([titleOf(server), client.contents()], [title, [bookmark("a", title)]]);
+      await client.settled();
+    }
+  }
+});
+
+test("a send-only profile leaves a kept Nextcloud title alone until the browser bookmark is renamed", async () => {
+  const server = elsewhere();
+  const client = nextcloudClient([folder("Left", [bookmark("a", "Mine")]), folder("Right", [])], server, "push");
+  await client.sync();
+  const [left, right] = client.root.children;
+  // Moving, copying, and a rename on the server are not renames in the browser.
+  const { id } = left.children[0];
+  left.children = [];
+  right.children.push({ id, parentId: right.id, ...bookmark("a", "Mine") });
+  await client.sync();
+  assert.deepEqual(server.tree(), [folder("Left", []), folder("Right", [bookmark("a", outsideTitle)])]);
+  await client.settled();
+  await client.bookmarks.create({ parentId: left.id, ...bookmark("a", "Page default") });
+  await client.sync();
+  assert.equal(titleOf(server), outsideTitle);
+  await client.bookmarks.remove(id);
+  await client.sync();
+  assert.deepEqual(server.tree(), [folder("Left", [bookmark("a", outsideTitle)]), folder("Right", [])]);
+  server.rename(bookmark("a").url, "Renamed on server");
+  await client.settled();
+  assert.equal(titleOf(server), "Renamed on server");
+  assert.deepEqual(client.contents(), [folder("Left", [bookmark("a", "Page default")]), folder("Right", [])]);
+  // Replacing the browser bookmark by another one is not a rename either.
+  await client.bookmarks.remove(left.children[0].id);
+  await client.bookmarks.create({ parentId: left.id, ...bookmark("a", "Added again") });
+  await client.sync();
+  await client.settled();
+  assert.equal(titleOf(server), "Renamed on server");
+  assert.deepEqual(client.contents()[0], folder("Left", [bookmark("a", "Added again")]));
+  // Once the titles match, nothing is remembered and the profile mirrors the browser title again.
+  server.rename(bookmark("a").url, "Added again");
+  await client.settled();
+  assert(!JSON.stringify(client.state).includes("kept"));
+  server.rename(bookmark("a").url, "Renamed on server");
+  await client.sync();
+  assert.equal(titleOf(server), "Added again");
+});
+
+test("a kept Nextcloud title reaches the browser when a send-only profile becomes bidirectional", async () => {
+  const server = elsewhere();
+  const client = nextcloudClient([bookmark("a", "Mine")], server, "push");
+  await client.sync();
+  client.setDirection("both");
+  await client.sync();
+  assert.deepEqual([titleOf(server), client.contents()], [outsideTitle, [bookmark("a", outsideTitle)]]);
+  await client.settled();
+});
+
+test("every copy of an address takes the title that Nextcloud already has", async () => {
+  for (const direction of ["both", "push"]) {
+    const slash = title => ({ title, url: "https://slash.test/" });
+    const server = elsewhere([{ title: "Slashless", url: "https://slash.test" }]);
+    const initial = [folder("Left", [bookmark("a", "First"), slash("Mine"), bookmark("b", "One")]),
+      folder("Right", [bookmark("a", outsideTitle), bookmark("b", "Two")])];
+    const client = nextcloudClient(initial, server, direction);
+    await client.sync();
+    const names = nodes => nodes.map(node => node.children.map(item => item.title));
+    assert.deepEqual(names(server.tree()), [[outsideTitle, "Slashless", "One"], [outsideTitle, "One"]]);
+    assert.deepEqual(names(client.contents()), names(direction === "both" ? server.tree() : initial));
+    assert.equal(countRequests(server, "PUT"), 0);
+    await client.settled();
+  }
+});
+
+test("a rename wins over the title elsewhere when the server dropped the bookmark from the folder", async () => {
+  for (const direction of ["both", "push"]) {
+    const server = elsewhere();
+    const client = nextcloudClient([bookmark("a", "Mine"), bookmark("b")], server, direction);
+    await client.sync();
+    server.detach(bookmark("a").url);
+    await client.bookmarks.update(client.root.children[0].id, { title: "Edited" });
+    await client.sync();
+    assert.deepEqual(server.tree("20"), [bookmark("a", "Edited")]);
+    await client.settled();
+
+    // The bookmark is back in the folder, but its rename is not sent.
+    server.detach(bookmark("a").url);
+    await client.bookmarks.update(client.root.children.find(node => node.url === bookmark("a").url).id, { title: "Edited again" });
+    const { fetch } = server;
+    server.fetch = async (url, init) => init.method === "PUT" ? new Response(null, { status: 503 }) : fetch(url, init);
+    await assert.rejects(client.sync(), /HTTP 503/);
+    assert.equal(server.tree().length, 2);
+    server.fetch = fetch;
+    await client.sync();
+    assert.equal(titleOf(server), "Edited again");
+    await client.settled();
+  }
+});
+
+test("a sync interrupted after any write keeps the titles elsewhere in the account", async () => {
+  const nodes = title => [bookmark("n1"), folder("Work", [bookmark("a", title), bookmark("n2")]), bookmark("b", title)];
+  for (const direction of ["both", "push"]) {
+    for (const between of ["nothing", "server rename", "browser rename", "new copy"]) {
+      for (let failAfter = 1, interrupted = true; interrupted; failAfter++) {
+        const server = elsewhere([bookmark("b", outsideTitle)]);
+        const initial = nodes("Mine");
+        const client = nextcloudClient(initial, server, direction);
+        let calls = 0;
+        // The write is done, but its answer never arrives.
+        const lose = call => async (...args) => {
+          const result = await call(...args);
+          if (++calls === failAfter) throw new Error("interrupted");
+          return result;
+        };
+        const { fetch } = server;
+        const { update } = client.bookmarks;
+        const failing = lose(fetch);
+        server.fetch = (url, init) => (init.method === "GET" || url.endsWith("/lock") ? fetch : failing)(url, init);
+        client.bookmarks.update = lose(update);
+        interrupted = await client.sync().then(() => false, () => true);
+        server.fetch = fetch;
+        client.bookmarks.update = update;
+        restart(client);
+        const attached = JSON.stringify(server.tree()).includes(bookmark("a").url);
+        const first = client.root.children.find(node => node.title === "Work").children[0];
+        let expected = outsideTitle;
+        if (between === "server rename") server.rename(bookmark("a").url, expected = "Renamed on server");
+        if (between === "browser rename") {
+          await client.bookmarks.update(first.id, { title: "Edited" });
+          // Before it is in the synced folder, it is not a synced bookmark yet.
+          if (attached) expected = "Edited";
+        }
+        if (between === "new copy") await addFirst(client, bookmark("a", "Page default"));
+        await client.sync();
+        const at = `${direction}, ${between}, write ${failAfter}`;
+        assert.deepEqual([titleOf(server), titleOf(server, "b")], [expected, outsideTitle], at);
+        const urls = list => rows(list).map(row => JSON.parse(row)[2]).sort();
+        assert.deepEqual(urls(client.contents()), [...urls(initial), ...(between === "new copy" ? [bookmark("a").url] : [])].sort(), at);
+        assert.deepEqual(urls(server.tree()), urls(client.contents()), at);
+        if (direction === "both") assert.deepEqual(client.contents(), server.tree(), at);
+        await client.settled();
+      }
+    }
+  }
+});
+
+test("a deletion review does not depend on titles elsewhere in the account", async () => {
+  const server = cloud();
+  server.addOutside(many("item", 130).map(node => ({ ...node, title: outsideTitle })));
+  const world = cloudWorld(many("old", 6), server);
+  await sync(world);
+  for (const node of [...world.client.root.children]) await world.client.bookmarks.remove(node.id);
+  for (const node of many("item", 130)) await world.client.bookmarks.create({ parentId: "folder", ...node });
+  await assert.rejects(sync(world), /remove many/);
+  assert.equal(countRequests(server, "GET bookmark?"), 6, "a paused sync looks nothing up");
+  // The preview checks only 100 of the 130.
+  assert.equal((await preview(world)).review.token, world.state.review.token);
+  await sync(world, world.state.review.token);
+  assert(server.tree().every(node => node.title === outsideTitle));
+  assert.deepEqual(contents(world.client.root.children), server.tree());
+});
+
+test("a preview of a first sync lists what each side would receive", async () => {
+  const storage = dav();
+  const empty = await agree(davWorld([folder("Work", [bookmark("a")]), bookmark("shared")], storage));
+  assert.deepEqual(empty.server.added.items, [{ ...bookmark("a"), path: ["Work"] }, { ...bookmark("shared"), path: [] }]);
+  assert.deepEqual([empty.server.folders, totals(empty.browser), empty.review, empty.stop], [{ added: 1, removed: 0 }, {}, null, ""]);
+
+  const joined = await agree(davWorld([bookmark("b"), bookmark("shared", "Mine")], storage));
+  assert.deepEqual([totals(joined.browser), totals(joined.server)], [{ added: 1 }, { added: 1, renamed: 1 }]);
+  assert.deepEqual(joined.server.renamed.items, [{ ...bookmark("shared", "Mine"), path: [], oldTitle: "shared" }]);
+  assert.deepEqual(titles(joined.browser.added), ["a"]);
+  const receiving = await agree(davWorld([bookmark("c")], storage, "pull"));
+  assert.deepEqual([totals(receiving.browser), totals(receiving.server)], [{ added: 3, removed: 1 }, {}]);
+  assert.deepEqual(totals((await agree(davWorld([], dav()))).server), {});
+});
+
+test("a preview names the bookmarks behind a deletion review, a move, and an order change", async () => {
+  const world = davWorld([...many("item", 10), folder("Old", [bookmark("x")])], dav());
+  await sync(world);
+  const { bookmarks, root } = world.client;
+  for (const node of root.children.slice(0, 6)) await bookmarks.remove(node.id);
+  await bookmarks.update(root.children.at(-1).id, { title: "New" });
+  const plan = await agree(world);
+  assert.deepEqual(plan.review.server, { removed: 6, total: 11 });
+  assert.deepEqual(titles(plan.server.removed), many("item", 6).map(node => node.title));
+  // The renamed folder is not a deletion of what it holds.
+  assert.deepEqual(plan.server.moved.items, [{ ...bookmark("x"), path: ["New"], from: ["Old"], oldTitle: "x" }]);
+  assert.deepEqual(plan.server.folders, { added: 1, removed: 1 });
+
+  await bookmarks.move(root.children[0].id, { parentId: "folder", index: 2 });
+  const order = await agree(world);
+  assert.deepEqual([order.server.order, order.browser.order, totals(order.server)], [true, false, {}]);
+  await bookmarks.update(root.children[0].id, { title: "Renamed" });
+  assert.deepEqual(totals((await agree(world)).server), { renamed: 1 });
+});
+
+test("a preview caps its lists and keeps the full counts", async () => {
+  const plan = await preview(davWorld(many("item", 250), dav()));
+  assert.deepEqual([plan.server.added.total, plan.server.added.items.length], [250, 200]);
+});
+
+test("a Nextcloud preview takes no lock and leaves out duplicates and refused URLs", async () => {
+  const refusing = bookmark("refused");
+  const server = cloud([folder("Work", [bookmark("s", "Server")])]);
+  server.refuse(refusing.url, "GET", 400, "Failed to parse URL");
+  const world = cloudWorld([bookmark("a"), bookmark("a", "Copy"), refusing, bookmark("s", "Mine")], server);
+  const first = await preview(world);
+  assert.deepEqual(titles(first.server.added), ["a", "refused", "Server"]);
+  assert.deepEqual(first.browser.renamed.items, [{ ...bookmark("s", "Server"), path: [], oldTitle: "Mine" }]);
+  assert(!server.requests.some(line => line.includes("lock")));
+  await assert.rejects(sync(world), /HTTP 400/);
+  assert.deepEqual(world.state.refused, [refusing.url]);
+  // Without a change to the stored list of refused URLs, the next preview leaves the bookmark out.
+  const next = await agree(world);
+  assert(!titles(next.server.added).includes("refused"));
+  assert.deepEqual(contents(world.client.root.children).slice(0, 3), [bookmark("a"), bookmark("a", "Copy"), refusing]);
+  for (const direction of ["push", "pull"]) await agree(cloudWorld([bookmark("a"), folder("L", [bookmark("a", "Other")])], cloud([bookmark("b")]), direction));
+});
+
+test("a Nextcloud preview lists the bookmarks that keep their title elsewhere in the account", async () => {
+  const server = cloud([bookmark("shared")]);
+  server.addOutside([bookmark("two", "Outside title"), bookmark("same"), folder("Deep", [bookmark("shared")])]);
+  const initial = [bookmark("one"), bookmark("two"), folder("Sub", [bookmark("same")])];
+  const kept = { total: 1, items: [{ ...bookmark("two", "Outside title"), path: [], browserTitle: "two" }] };
+  const plan = await agree(cloudWorld(initial, server));
+  assert.deepEqual([totals(plan.server), totals(plan.browser)], [{ added: 3 }, { added: 1, renamed: 1 }]);
+  assert.deepEqual(titles(plan.server.added), ["one", "Outside title", "same"]);
+  assert.deepEqual(plan.browser.renamed.items, [{ ...bookmark("two", "Outside title"), path: [], oldTitle: "two" }]);
+  assert.deepEqual([plan.server.kept, plan.server.elsewhere], [kept, { total: 0, items: [], unchecked: 0 }]);
+  assert.deepEqual(server.tree("20")[0], bookmark("two", "Outside title"));
+
+  const sending = elsewhere();
+  const world = cloudWorld([bookmark("a", "Mine")], sending, "push");
+  const sent = await agree(world);
+  assert.deepEqual([totals(sent.server), totals(sent.browser)], [{ added: 1 }, {}]);
+  assert.deepEqual(sent.server.kept.items, [{ ...bookmark("a", outsideTitle), path: [], browserTitle: "Mine" }]);
+  assert.deepEqual([contents(world.client.root.children), sending.tree("20")], [[bookmark("a", "Mine")], [bookmark("a", outsideTitle)]]);
+
+  // An edit wins over a deletion on the server, and renames the bookmark that is still elsewhere.
+  sending.detach(bookmark("a").url);
+  await world.client.bookmarks.update(world.client.root.children[0].id, { title: "Edited" });
+  const edited = await agree(world);
+  assert.deepEqual([edited.server.kept.total, edited.server.elsewhere.items], [0, [{ ...bookmark("a", "Edited"), path: [], oldTitle: outsideTitle }]]);
+
+  const receiving = cloud([bookmark("a")]);
+  receiving.addOutside([bookmark("b", "Outside title")]);
+  assert.equal((await agree(cloudWorld([bookmark("b")], receiving, "pull"))).server.elsewhere, undefined);
+});
+
+test("a Nextcloud preview limits its lookups and counts what it did not check", async t => {
+  const server = cloud([], 1);
+  server.addOutside(many("item", 130).map(node => ({ ...node, title: "Outside title" })));
+  const plan = await preview(cloudWorld(many("item", 130), server));
+  assert.deepEqual([plan.stop, plan.server.added.total, plan.server.kept.total, plan.server.elsewhere.unchecked], ["", 130, 100, 30]);
+  assert.deepEqual(plan.server.kept.items.map(item => item.browserTitle), many("item", 100).map(node => node.title));
+  assert.equal(countRequests(server, "GET bookmark?url="), 100);
+  assert.equal(server.peak, 4);
+
+  const failing = cloud();
+  failing.addOutside(many("item", 6).map(node => ({ ...node, title: "Outside title" })));
+  failing.refuse(bookmark("item1").url, "GET", 400, "Failed to parse URL");
+  failing.refuse(bookmark("item3").url, "GET", 500, "Database error");
+  const partial = await preview(cloudWorld(many("item", 6), failing));
+  assert.deepEqual([partial.stop, partial.server.added.total, partial.server.elsewhere.unchecked], ["", 6, 2]);
+  assert.deepEqual(partial.server.kept.items.map(item => item.browserTitle), ["item0", "item2", "item4", "item5"]);
+
+  // A server that hardly answers does not hold the preview up for every bookmark.
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const slow = cloud();
+  const world = cloudWorld(many("item", 50), slow);
+  const { fetch } = world;
+  world.fetch = async (url, init) => {
+    if (url.includes("bookmark?url=")) t.mock.timers.tick(10_000);
+    return fetch(url, init);
+  };
+  const late = await preview(world);
+  const lookups = countRequests(slow, "GET bookmark?url=");
+  assert(lookups < 10, `${lookups} lookups`);
+  assert.deepEqual([late.stop, late.server.elsewhere.unchecked], ["", 50 - lookups]);
+});
+
+test("a preview after an interrupted sync plans from the journal", async () => {
+  const storage = dav();
+  await sync(davWorld([bookmark("keep"), bookmark("new")], storage));
+  const world = davWorld([bookmark("keep"), bookmark("local")], storage);
+  const { create } = world.client.bookmarks;
+  world.client.bookmarks.create = async () => { throw new Error("interrupted"); };
+  await assert.rejects(sync(world), /interrupted/);
+  world.client.bookmarks.create = create;
+  assert(world.state.pending.local && world.state.pending.remote);
+  const plan = await agree(world);
+  assert.deepEqual([totals(plan.browser), totals(plan.server)], [{ added: 1 }, {}]);
+});
+
+test("a preview reports the error that would stop the sync, with the changes when they are known", async () => {
+  const storage = dav();
+  const world = davWorld([bookmark("a"), folder("Local", [bookmark("b")])], storage);
+  await sync(world);
+  storage.replace(JSON.stringify({ format: "quill", version: 1, bookmarks: [bookmark("a")], devices: [] }));
+  await world.client.bookmarks.create({ parentId: world.client.root.children[1].id, title: "File", url: "file:///x" });
+  const blocked = await agree(world);
+  assert.match(blocked.stop, /contains excluded bookmarks/);
+  assert.deepEqual(titles(blocked.browser.removed), ["b"]);
+  storage.remove();
+  const missing = await agree(world);
+  assert.match(missing.stop, /sync file is missing/);
+  assert.equal(missing.browser, null);
+  assert.match((await agree(davWorld([], dav(), "pull"))).stop, /sync file is missing/);
+
+  const passphrase = "a long shared passphrase";
+  const encrypted = dav();
+  encrypted.replace(await encodeFile({ format: "quill", version: 1, bookmarks: [], devices: [] }, passphrase, options.url, 1));
+  const locked = { ...davWorld([bookmark("a")], encrypted, "both", { passphrase: "a wrong shared passphrase" }), server: () => [] };
+  assert.match((await agree(locked)).stop, /Could not decrypt/);
+
+  const weak = { ...davWorld([bookmark("a")], dav()), fetch: async () => Response.json(
+    { format: "quill", version: 1, bookmarks: [], devices: [] }, { headers: { ETag: 'W/"weak"' } }) };
+  const plan = await agree(weak);
+  assert.match(plan.stop, /strong ETag/);
+  assert.deepEqual(titles(plan.server.added), ["a"]);
+
+  const work = (...names) => folder("Work", names.map(name => bookmark(name)));
+  const ambiguous = davWorld([work("a"), work("b"), work("c")], dav());
+  await sync(ambiguous);
+  const [first, second, third] = ambiguous.client.root.children;
+  await ambiguous.client.bookmarks.remove(first.children[0].id);
+  await ambiguous.client.bookmarks.remove(first.id);
+  for (const { children } of [second, third]) await ambiguous.client.bookmarks.update(children[0].id, { url: bookmark(`${children[0].title}2`).url });
+  assert.match((await agree(ambiguous)).stop, /changed ambiguously/);
+  const revoked = davWorld([], dav());
+  revoked.client.permissions = { contains: async () => false };
+  assert.match((await agree(revoked)).stop, /access was revoked/);
+});
+
+test("previews agree with the syncs that follow them for random edits on both sides", async () => {
+  let seed = 7;
+  const pick = count => (seed = seed * 1103515245 + 12345 & 0x7fffffff) % count;
+  // A URL has one title per tree, as the Nextcloud fake requires.
+  const random = (depth = 0, names = {}) => {
+    const urls = new Set();
+    return Array.from({ length: pick(6) }, () => {
+      if (depth < 2 && !pick(3)) return folder(`F${pick(3)}`, random(depth + 1, names));
+      const name = `u${pick(9)}`;
+      return bookmark(name, names[name] ??= `T${pick(3)}`);
+    }).filter(node => !node.url || (!urls.has(node.url) && urls.add(node.url)));
+  };
+  let stopped = 0;
+  for (let round = 0; round < 150; round++) {
+    const direction = ["both", "push", "pull"][round % 3];
+    for (const nextcloud of [false, true]) {
+      const storage = dav();
+      const server = cloud(random());
+      server.addOutside(random());
+      storage.replace(JSON.stringify({ format: "quill", version: 1, bookmarks: random(), devices: [] }));
+      const world = nextcloud ? cloudWorld(random(), server, direction) : davWorld(random(), storage, direction);
+      stopped += Boolean((await agree(world)).stop);
+      if (nextcloud) {
+        server.replace(random());
+        server.addOutside(random());
+      } else storage.replace(JSON.stringify({ format: "quill", version: 1, bookmarks: random(), devices: [] }));
+      world.client = browser(random());
+      stopped += Boolean((await agree(world)).stop);
+    }
+  }
+  assert(stopped < 200, `${stopped} of 600 rounds stopped`);
 });

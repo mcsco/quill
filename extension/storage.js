@@ -5,7 +5,7 @@ const decoder = new TextDecoder();
 const iterations = 600_000;
 const legacyData = encoder.encode("Quill sync file v1");
 const fileLimit = 16 * 1024 * 1024;
-const strongETag = etag => /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(etag);
+export const strongETag = etag => /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(etag);
 function webDAVValidator(headers) {
   const etag = headers.get("ETag") ?? "";
   const nextcloud = headers.get("OC-ETag");
@@ -199,10 +199,8 @@ export class WebDAV {
     return file;
   }
 
-  /** @param {{beforeSend?: () => Promise<void>, rejected?: () => Promise<void>}} [hooks] */
-  async write(document, file, hooks = {}) {
-    const { beforeSend, rejected } = hooks;
-    const { etag, revision } = file;
+  // Makes the body of a write, or throws what would stop it, without contacting the server.
+  async prepare(document, { etag, revision }) {
     if (etag !== null && !strongETag(etag)) {
       throw new Error("WebDAV requires a strong ETag for safe updates. Check whether proxy compression weakens or strips ETags.");
     }
@@ -211,6 +209,14 @@ export class WebDAV {
     if (!Number.isSafeInteger(nextRevision)) throw new Error("The encrypted file reached its revision limit.");
     const body = encoder.encode(await encodeFile(document, this.passphrase, this.url, nextRevision));
     if (body.byteLength > fileLimit) throw new Error("The WebDAV sync file exceeds 16 MiB.");
+    return { body, nextRevision };
+  }
+
+  /** @param {{beforeSend?: () => Promise<void>, rejected?: () => Promise<void>}} [hooks] */
+  async write(document, file, hooks = {}) {
+    const { beforeSend, rejected } = hooks;
+    const { etag } = file;
+    const { body, nextRevision } = await this.prepare(document, file);
     await beforeSend?.();
     if (this.cache) delete this.cache.file;
     const response = await this.request(this.url, {

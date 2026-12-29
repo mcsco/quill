@@ -153,3 +153,49 @@ The background now syncs a profile about five seconds after a bookmark inside it
 63 unit tests pass. With the `sync-on-change`, `sync-on-change-races`, and `sync-on-change-move` scenarios (the last two came from a review that reproduced the three cases above), Brave passed 28 of 28 and Firefox 23 of 23.
 
 Suggested and not built: change preview before a first sync or deletion review, a restore button for backups, a test-connection button that also probes `If-Match` support, faster first Nextcloud syncs, sync at browser start, and keeping a large deletion’s backup when small ones follow.
+
+## Seven features, 2026-12-29
+
+Built by sub-agents on the local branch `more-features` and checked one by one.
+
+- **Change preview.** `previewSync` (`sync.js`) runs a sync up to its first write and returns per-side lists of added, removed, moved, and renamed bookmarks (`preview.js`). The `preview` message runs it without cache, lock, or stored state. Settings has a Preview changes panel, and the deletion review lists the bookmarks when the dry run produces the pending review’s token.
+- **Restore.** `restore.js` and the `restore` message add back what a backup holds and the folder lacks. It drops restored items from the stored base first, so the next sync does not delete them again. It is refused for receive-only profiles, a pending review, or an unfinished journal.
+- **Test connection.** `connection.js` and the `testConnection` message check the form’s settings without saving. The conditional-write probe uses `<file>.quill-probe-<uuid>` and always tries to delete it. On Nextcloud the deleted probe stays in the Files trash.
+- **Sync at browser start.** `onStartup` syncs each unpaused profile ten seconds after `restoreSchedules`. `onInstalled` does not.
+- **Faster Nextcloud adds.** `NextcloudBookmarks.createAll` adds new bookmarks with four requests in flight after folders are created one at a time. A folder that gained two or more bookmarks always gets the `childorder` PATCH, because parallel creates can tie on position. On the test server 100 new bookmarks went from 164.5 to 56.9 seconds.
+- **Protected backups.** A backup from an approved deletion carries `reviewed: true`. `limitBackups` keeps the newest backup and drops reviewed ones last. Status exposes `reviewedBackups` (stored as `reviewedTimes`).
+- **Remembered synced copy.** For Nextcloud profiles the stored base carries browser IDs, and `BrowserBookmarks` takes it as a fourth argument, so the copy managed at the last sync stays managed while it is in its folder. WebDAV bases hold no IDs.
+
+The account queue in `background.js` is now `turns`, keyed by Nextcloud account or profile ID, and previews and connection tests take a turn too. `fix08-keepalive` uses a 1.6 second fixture delay, because the faster adds finished its sync in under a minute.
+
+Validation on the combined code: 104 unit tests, fuzz 2,000 of 2,000, Brave 32 of 32 scenarios, Firefox 26 of 26 (six are Chromium only), and 16 of 16 live checks against Nextcloud 35.0.4 with a simulated browser. Not verified: `npm run check`, native permission prompts, restore on a Nextcloud profile in a browser, and sync at start in Firefox beyond its unit test.
+
+Still open: skipping the per-bookmark lookup would roughly halve Nextcloud requests but relies on server behaviour only read in source; an interrupted first sync has no remembered copy yet; removals and per-folder ordering on Nextcloud are still sequential; and the earlier items on lock expiry, interrupted bidirectional reorders, unpacked Chromium reloads, and servers that ignore `If-Match` during sync (Test connection now detects them, sync does not).
+
+## Review of the seven features, 2026-12-29
+
+An independent review reproduced four defects and one portability issue. All are fixed on `more-features`.
+
+- **Test connection could delete a file it had not created.** The probe now reads its random address first and writes only if that answers 404. After creating the file it confirms the sync file is unchanged and that the probe address returns this run’s unique content before writing again. It deletes only content it has read back as its own, with `If-Match` when the ETag is strong, and sends no DELETE after a refused creation. Remaining worst case: a server that answers 404 for the probe address, routes writes there to the sync file, and ignores `If-None-Match` can still have the sync file overwritten once; the test detects and reports it.
+- **Test connection accepted an empty file for a receive-only profile.** It now applies the sync’s requirement and message. It still cannot see a profile’s sync history, so a previously synced profile whose file has vanished passes as a first sync would.
+- **Restore could write into a folder chosen after the dialog opened.** The dry `restore` message returns a token over the profile’s scope and direction, the backup, and every addition (`planToken` in `model.js`, shared with the deletion review). `apply` must carry it, and a mismatch writes nothing.
+- **Preview missed Nextcloud renames outside the selected folder.** `NextcloudBookmarks.outsideRenames` looks up each bookmark to be added (at most 100, four at a time, about 30 seconds) and the plan carries `server.elsewhere = { total, items, unchecked }`.
+- **`Map.groupBy` is replaced with a loop.** An audit found no other API beyond ES2023 or the minimum browsers. Chromium 120 to 123 name a timeout `AbortError`, which `connection.js` now accepts.
+
+Validation: 121 unit tests (including the new `test/connection.test.js`), fuzz 2,000 of 2,000, Brave 33 of 33 and Firefox 27 of 27 browser scenarios, and 8 of 8 live checks of the reworked connection test and preview against Nextcloud 35. The probe’s safety branches are covered by unit tests only, because the live server behaves correctly. `npm run check` now passes. Its first run found one error, a tuple parameter in `connection.js` given a plain string array, which is fixed.
+
+Open decision: on a first sync, an address that already exists elsewhere in the Nextcloud account is renamed to the browser’s title. Keeping the server’s title instead would match the existing server-title preference.
+
+## Nextcloud keeps an existing title, 2026-12-29
+
+The owner decided the open question above. Adding a bookmark whose address already exists elsewhere in the Nextcloud account no longer renames it there.
+
+- `createBookmark` attaches the existing bookmark and leaves its title for addresses this sync is adding (`nextcloud.added`), and reports the title in `nextcloud.existing`. After the server write, `syncBookmarks` applies those titles to the target, so a bidirectional profile renames the browser copy in the same sync and the base records that title.
+- A send-only profile keeps the browser title and marks the base node `kept: true` while the titles differ, so later syncs do not retry the rename.
+- A rename is the same browser bookmark ID with a different title (`editedUrls`). It still wins in every folder of the account.
+- The journal gains `pending.titles`, so a retry after an interruption knows whose title to leave alone.
+- The preview’s lookup is now `titlesElsewhere`, and the plan carries `server.kept`.
+
+Still able to change a title elsewhere in the account, by existing rules: a duplicate taking over after the synced copy is deleted; a first sync where the synced server folder itself already holds the address under another title; and, on send-only, a server-side rename of a bookmark without a recorded difference.
+
+Validation: 129 unit tests, a clean `npm run check`, fuzz 2,000 of 2,000, Brave 33 of 33 and Firefox 27 of 27 browser scenarios, and 15 of 15 live cases against Nextcloud 35. The live lookup returns nothing for an address that is only in the Bookmarks trash, so a re-added bookmark takes its new title; Nextcloud reuses the trashed record, whose trash entry then shows the new title too.
