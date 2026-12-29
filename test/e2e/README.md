@@ -76,6 +76,7 @@ From the same review, in both browsers:
 - `bom-only-file`: a file with only a byte order mark is rejected and left alone.
 - `nextcloud-refused`, `nextcloud-not-refused`: a refused URL is left out after one failed sync and retried after a save.
   HTTP 403 and a 400 without a reason never exclude a bookmark.
+- `theme-help`: the theme switch applies, persists and reaches the popup; the status card, numbered steps, save bar and every “?” description work.
 
 `device.syncInterrupted(method, count)` wraps `bookmarks[method]` in the running background context, so the browser really
 performs `count` calls and the sync then stops. Chromium's worker is stopped through CDP. In Firefox the last call reports an

@@ -137,7 +137,10 @@ class FirefoxPage {
   async element(selector) {
     await until(() => this.eval(css => {
       const node = document.querySelector(css);
-      return Boolean(node && !node.disabled && node.getClientRects().length);
+      if (!node || node.disabled || !node.getClientRects().length) return false;
+      // Marionette scrolls a control only just into view, where the sticky save bar can cover it.
+      node.scrollIntoView({ block: "center" });
+      return true;
     }, selector), `${selector} to be visible and enabled`);
     const { value } = await this.send("WebDriver:FindElement", { using: "css selector", value: selector });
     return { id: Object.values(value)[0] };

@@ -98,6 +98,7 @@ export async function syncProfile(api, profile, previous, device, fetcher, optio
   const { backup: legacyBackup, ...saved } = previous;
   let state = { ...saved, backups: [...(saved.backups ?? []), ...(legacyBackup ? [legacyBackup] : [])].slice(0, backupLimit) };
   let tabsTruncated = null;
+  let tabsPublished = null;
   const checkpoint = async patch => {
     const next = { ...state, ...patch };
     await options.checkpoint?.(next);
@@ -152,6 +153,7 @@ export async function syncProfile(api, profile, previous, device, fetcher, optio
     const devices = pull ? updated.devices.filter(item => item.id !== device.id && freshSnapshot(item, now)) : [];
     await checkpoint({ devices, fileSeen: file.etag !== null || state.fileSeen });
     const published = updated.devices.find(item => item.id === device.id)?.tabs.length;
+    if (tabs) tabsPublished = published;
     if (tabs && published < tabs.length) tabsTruncated = { published, open: tabs.length };
   }
 
@@ -305,5 +307,5 @@ export async function syncProfile(api, profile, previous, device, fetcher, optio
       return true;
     });
   }
-  return { ...state, tabsTruncated, syncedAt: now };
+  return { ...state, tabsTruncated, tabsPublished, syncedAt: now };
 }

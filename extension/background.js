@@ -46,6 +46,8 @@ async function readState(id) {
   };
 }
 
+const countBookmarks = nodes => nodes.reduce((count, node) => count + (node.url ? 1 : countBookmarks(node.children)), 0);
+
 function stateChanges(id, stored, next) {
   const { base, pending, backups, ...small } = next;
   const changes = {};
@@ -55,8 +57,11 @@ function stateChanges(id, stored, next) {
   const sameBackups = backups.length === stored.backups?.length &&
     backups.every((backup, index) => backup === stored.backups[index]);
   if (!sameBackups) changes[`backups:${id}`] = backups;
-  if (!sameBackups || Object.keys({ ...stored, ...small }).some(name => !parts.includes(name) && stored[name] !== small[name])) {
-    changes[stateKey(id)] = { ...small, backupTimes: backups.map(item => item.createdAt) };
+  if (!sameBackups || base !== stored.base || Object.keys({ ...stored, ...small })
+    .some(name => !parts.includes(name) && name !== "bookmarkCount" && stored[name] !== small[name])) {
+    // The count lets the status view describe the base without loading it.
+    changes[stateKey(id)] = { ...small, bookmarkCount: base ? countBookmarks(base) : null,
+      backupTimes: backups.map(item => item.createdAt) };
   }
   return changes;
 }
@@ -318,6 +323,7 @@ function visibleStatus(profile, state) {
     error: state.error, syncedAt: state.syncedAt, review: state.review,
     hasBackup: backups.length > 0, backups, tabsTruncated: state.tabsTruncated ?? null,
     refused: state.refused ?? [],
+    bookmarks: state.bookmarkCount ?? null, tabsPublished: state.tabsPublished ?? null,
     devices: canPull(profile.direction) && profile.tabMode !== "off" ? state.devices : [],
   };
 }
@@ -348,12 +354,14 @@ api.alarms.onAlarm.addListener(alarm => {
 async function view(settings) {
   const list = await profiles();
   const states = list.length ? await api.storage.local.get(list.map(item => stateKey(item.id))) : {};
+  const alarms = new Map((await api.alarms.getAll()).map(alarm => [alarm.name, alarm.scheduledTime]));
   return {
     device: await device(),
     profiles: list.map(profile => ({
       profile: settings ? publicProfile(profile) : { id: profile.id, name: profile.name, paused: profile.paused,
         direction: profile.direction, tabMode: profile.tabMode },
-      status: { ...visibleStatus(profile, states[stateKey(profile.id)] ?? {}), syncing: running.has(profile.id) },
+      status: { ...visibleStatus(profile, states[stateKey(profile.id)] ?? {}), syncing: running.has(profile.id),
+        nextSync: alarms.get(prefix + profile.id) ?? null },
     })),
   };
 }

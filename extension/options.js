@@ -1,6 +1,7 @@
 import { endpoint, fileUrl, originPattern, canPull, profileOrigins, validateProfile } from "./model.js";
 
 import { currentTabs } from "./sync.js";
+import { setupHelp } from "./help.js";
 import { action, api, byId, element, refusedText, renderTabs, send, showStatus, statusText, tabLimitText } from "./ui.js";
 
 const form = /** @type {HTMLFormElement} */ (byId("profile-form"));
@@ -108,12 +109,36 @@ function renderNavigation() {
     const button = action(profile.name, () => {
       // Only the open profile is kept current, so read the status of the one being opened.
       if (selectProfile(profile.id)) refreshStatus();
-    }, "profile-link");
+    }, "tab");
     if (profile.id === active) button.setAttribute("aria-current", "page");
-    button.append(element("span", profile.backend === "webdav" ? "WebDAV" : "Nextcloud Bookmarks", "hint"));
+    button.title = profile.backend === "webdav" ? "WebDAV" : "Nextcloud Bookmarks";
     list.append(button);
   }
-  if (!records.length) list.append(element("p", "No saved profiles", "hint"));
+  if (active) addButton.removeAttribute("aria-current");
+  else addButton.setAttribute("aria-current", "page");
+}
+
+function renderSummary(record) {
+  const pill = byId("status-pill");
+  pill.hidden = !record;
+  if (!record) return showStatus(byId("status-detail"), "");
+  const { profile, status: info } = record;
+  const [state, label] = info.syncing ? ["busy", "Syncing…"]
+    : info.error || info.review ? ["attention", "Needs attention"]
+      : profile.paused ? ["idle", "Paused"]
+        : info.syncedAt ? ["ok", "Up to date"] : ["idle", "Not synced yet"];
+  pill.dataset.state = state;
+  pill.textContent = label;
+  const count = (number, one, many) => `${number.toLocaleString()} ${number === 1 ? one : many}`;
+  const others = info.devices?.length ?? 0;
+  showStatus(byId("status-detail"), [
+    profile.folder && info.bookmarks != null && count(info.bookmarks, "bookmark", "bookmarks"),
+    profile.tabMode !== "off" && profile.direction !== "pull" && info.tabsPublished != null &&
+      count(info.tabsPublished, "tab shared", "tabs shared"),
+    others && `tabs from ${count(others, "other device", "other devices")}`,
+    info.nextSync && !profile.paused &&
+      `next sync at ${new Date(info.nextSync).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`,
+  ].filter(Boolean).join(" · "));
 }
 
 function markDirty(value = true) {
@@ -138,6 +163,8 @@ function updateActions() {
   syncButton.textContent = info?.syncing ? "Syncing…" : "Sync now";
   syncButton.title = dirty ? "Save your profile changes before syncing." : "";
   approveButton.disabled = pending || dirty || Boolean(info?.syncing);
+  byId("unsaved").hidden = !dirty;
+  renderSummary(record);
   renderBackups(info?.backups ?? []);
   showStatus(byId("tab-limit"), tabLimitText(info?.tabsTruncated));
   showStatus(byId("refused"), refusedText(info?.refused));
@@ -446,5 +473,31 @@ async function initialize() {
   const initial = records.find(entry => encodeURIComponent(entry.profile.id) === requested) ?? records[0];
   selectProfile(initial?.profile.id, true);
 }
+
+const deviceToggle = byId("device-toggle");
+deviceToggle.addEventListener("click", () => {
+  const form = byId("device-form");
+  form.hidden = !form.hidden;
+  deviceToggle.setAttribute("aria-expanded", String(!form.hidden));
+  if (!form.hidden) deviceField.focus();
+});
+
+const themeButtons = /** @type {NodeListOf<HTMLButtonElement>} */ (document.querySelectorAll("[data-theme-choice]"));
+function showTheme() {
+  const theme = localStorage.getItem("theme") ?? "system";
+  for (const button of themeButtons) button.setAttribute("aria-pressed", String(button.dataset.themeChoice === theme));
+}
+for (const button of themeButtons) {
+  button.addEventListener("click", () => {
+    // theme.js reads this before each Quill page paints.
+    if (button.dataset.themeChoice === "system") localStorage.removeItem("theme");
+    else localStorage.setItem("theme", button.dataset.themeChoice);
+    /** @type {any} */ (globalThis).applyTheme();
+    showTheme();
+  });
+}
+addEventListener("storage", showTheme);
+showTheme();
+setupHelp(byId("help-text"), () => fields.backend.value);
 
 initialize().catch(error => showStatus(status, error.message, true));

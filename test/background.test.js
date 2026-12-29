@@ -246,7 +246,7 @@ backgroundTest("migration splits version 1 state without losing the base, journa
   assert.deepEqual(f.state["pending:p"], original.pending);
   assert.deepEqual(f.state["backups:p"], [original.backup]);
   assert.deepEqual(f.state["state:p"],
-    { review: null, devices: [], fileSeen: true, revision: 0, syncedAt: 9, error: "", backupTimes: [5] });
+    { review: null, devices: [], fileSeen: true, revision: 0, syncedAt: 9, error: "", bookmarkCount: 1, backupTimes: [5] });
   assert.deepEqual(await send("backup", { id: "p" }), original.backup);
   assert.deepEqual(await send("backup", { id: "p", createdAt: 5 }), original.backup);
   assert.equal(await send("backup", { id: "p", createdAt: 6 }), null);

@@ -64,7 +64,7 @@ User testing in Brave confirmed the toolbar icon but found the old Q still drawn
 
 ## Code review and fixes, 2026-12-29
 
-A full review found no critical data-loss, security, or crash defect, but several smaller defects and performance costs. They were fixed the same day by sub-agents working in batches, each checked by diff review, the test suite, and a two-device fuzz. Nothing is committed yet.
+A full review found no critical data-loss, security, or crash defect, but several smaller defects and performance costs. They were fixed the same day by sub-agents working in batches, each checked by diff review, the test suite, and a two-device fuzz.
 
 Fixed:
 
@@ -91,7 +91,7 @@ Validation:
 
 ## Second review, 2026-12-29
 
-An independent review of the fixes reproduced four more defects and two smaller ones. All are fixed, along with the refused-URL defect the live test had found. Nothing is committed yet.
+An independent review of the fixes reproduced four more defects and two smaller ones. All are fixed, along with the refused-URL defect the live test had found.
 
 Fixed:
 
@@ -124,4 +124,16 @@ Still open:
 - Quill does not probe for WebDAV servers that ignore `If-Match`, and a 101st device publishing tabs would still fail the file check.
 - Whether a manual sync longer than five minutes survives in Chromium is untested.
 
-Next step: commit this work, then decide between faster first Nextcloud syncs and stored browser IDs for duplicate handling.
+Next step: decide between faster first Nextcloud syncs and stored browser IDs for duplicate handling.
+
+## Settings redesign, 2026-12-29
+
+Settings is rebuilt as one column of three numbered steps, with profiles as tabs, a status card, and a sticky save bar.
+
+- The status card shows a state pill, the last sync, the bookmark count, shared tabs, other devices, and the next scheduled sync. The background supplies `bookmarks` (kept as `bookmarkCount` in `state:<id>`), `tabsPublished`, and `nextSync` (from the alarm) in each status.
+- A System, Light, and Dark switch stores the choice in `localStorage` under `theme`. `theme.js` applies it before each page paints, and the popup follows it.
+- Each setting has a “?” button. `help.js` holds the descriptions and shows one on hover, focus, or click.
+- Chromium sets a 75% body font size on extension pages, which had shrunk the form controls. `ui.css` now resets it.
+- The page must tolerate a status without the new fields: an unpacked Chromium installation can pair new pages with the previous worker until Reload is pressed.
+
+All 62 unit tests pass. With the new `theme-help` scenario, Brave passed 25 of 25 and Firefox 20 of 20. The harness now scrolls a control to the middle of the window before Firefox clicks it, because the save bar can cover a control at the bottom edge.
