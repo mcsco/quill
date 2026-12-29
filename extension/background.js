@@ -1,5 +1,7 @@
-import { accountScope, canPull, endpoint, fileUrl, originPattern, profileOrigins, same, validateProfile } from "./model.js";
-import { BrowserBookmarks, NextcloudBookmarks, checkBrowserScope, checkNextcloudScope } from "./bookmarks.js";
+import {
+  accountScope, canPull, canPush, endpoint, fileUrl, originPattern, plain, profileOrigins, same, treeEqual, validateProfile,
+} from "./model.js";
+import { BrowserBookmarks, NextcloudBookmarks, checkBrowserScope, checkNextcloudScope, excludeUrls } from "./bookmarks.js";
 import { syncProfile } from "./sync.js";
 
 const api = globalThis.browser ?? globalThis.chrome;
@@ -282,8 +284,8 @@ async function run(profile, peers, approval) {
 }
 
 // Reserve per-profile work briefly. Read-only views and different profiles never wait on its network calls.
-/** @param {string} id @param {{scheduled?: boolean, approval?: string}} [request] */
-async function startSync(id, { scheduled = false, approval } = {}) {
+/** @param {string} id @param {{scheduled?: boolean, changed?: boolean, approval?: string}} [request] */
+async function startSync(id, { scheduled = false, changed = false, approval } = {}) {
   const reservation = await enqueue(async () => {
     const list = await profiles();
     const profile = list.find(item => item.id === id);
@@ -295,11 +297,23 @@ async function startSync(id, { scheduled = false, approval } = {}) {
       throw new Error("This profile was removed.");
     }
     if (scheduled && profile.paused) return {};
+    // The profile may have been edited since the bookmark change that asked for this sync.
+    if (changed && !syncsOnChange(profile)) return {};
     if (running.has(id)) {
       if (approval) throw new Error("A sync is already running for this profile. Try again when it completes.");
+      if (changed) changedWhileSyncing.add(id);
       return { task: running.get(id) };
     }
-    const task = run(profile, list.filter(item => item !== profile), approval).finally(async () => {
+    // This sync reads the browser now, so it covers a change that is still waiting.
+    cancelChange(id);
+    // One Nextcloud account has one lock, so its bookmark syncs take turns.
+    const account = profile.backend === "nextcloud" && profile.folder ? JSON.stringify(accountScope(profile)) : null;
+    const turn = accounts.get(account) ?? Promise.resolve();
+    const task = turn.then(() => run(profile, list.filter(item => item !== profile), approval)).then(async status => {
+      // A change during a sync is usually its own write. It was the user's if the sync failed or the folder differs from what was synced.
+      if (changedWhileSyncing.delete(id) && (status.error || await unsynced(profile))) syncSoon(id);
+      return status;
+    }).finally(async () => {
       running.delete(id);
       if (!running.size) {
         clearInterval(keepAlive);
@@ -309,6 +323,11 @@ async function startSync(id, { scheduled = false, approval } = {}) {
       await updateBadge();
     });
     running.set(id, task);
+    if (account) {
+      const settled = task.catch(() => {});
+      accounts.set(account, settled);
+      settled.then(() => { if (accounts.get(account) === settled) accounts.delete(account); });
+    }
     // Chromium stops a worker after 30 seconds without an extension API call, and fetch does not count.
     keepAlive ??= setInterval(() => api.runtime.getPlatformInfo().catch(() => {}), 20_000);
     return { task };
@@ -350,6 +369,64 @@ api.alarms.onAlarm.addListener(alarm => {
     startSync(alarm.name.slice(prefix.length), { scheduled: true }).catch(console.error);
   }
 });
+
+// Sync shortly after a bookmark in a synced folder changes, so a burst of edits makes one sync.
+const changeDelay = 5000;
+const changeTimers = new Map();
+const changedWhileSyncing = new Set();
+const accounts = new Map();
+
+// A receive-only profile would only undo the change, so it waits for its schedule.
+const syncsOnChange = profile => Boolean(profile.folder) && !profile.paused && canPush(profile.direction);
+
+function cancelChange(id) {
+  clearTimeout(changeTimers.get(id));
+  changeTimers.delete(id);
+}
+
+function syncSoon(id) {
+  cancelChange(id);
+  changeTimers.set(id, setTimeout(() => {
+    changeTimers.delete(id);
+    startSync(id, { scheduled: true, changed: true }).catch(console.error);
+  }, changeDelay));
+}
+
+// Whether the browser folder differs from what the last sync recorded.
+async function unsynced(profile) {
+  try {
+    const adapter = new BrowserBookmarks(api.bookmarks, Boolean(api.runtime.getBrowserInfo), profile.backend === "nextcloud");
+    const { base, refused = [] } = await readState(profile.id);
+    return !treeEqual(plain(excludeUrls(await adapter.read(profile.folder), refused)), base ?? []);
+  } catch {
+    return false;
+  }
+}
+
+/** @param {...string} folders The folders whose contents changed. */
+async function bookmarksChanged(...folders) {
+  const list = (await profiles()).filter(syncsOnChange);
+  if (!list.length) return;
+  const ancestors = new Set();
+  for (let id of folders) {
+    while (id && !ancestors.has(id)) {
+      ancestors.add(id);
+      id = (await api.bookmarks.get(id).catch(() => []))[0]?.parentId;
+    }
+  }
+  for (const { id, folder } of list) {
+    if (!ancestors.has(folder)) continue;
+    if (running.has(id)) changedWhileSyncing.add(id);
+    else syncSoon(id);
+  }
+}
+
+const changed = (...folders) => { bookmarksChanged(...folders).catch(console.error); };
+api.bookmarks?.onCreated?.addListener((_id, node) => changed(node.parentId));
+api.bookmarks?.onRemoved?.addListener((_id, info) => changed(info.parentId));
+api.bookmarks?.onChanged?.addListener(id => changed(id));
+api.bookmarks?.onMoved?.addListener((_id, info) => changed(info.parentId, info.oldParentId));
+api.bookmarks?.onChildrenReordered?.addListener(id => changed(id));
 
 async function view(settings) {
   const list = await profiles();
@@ -395,6 +472,10 @@ async function handle(message) {
     if (!["save", "remove"].includes(message.type)) throw new Error("Unknown Quill action.");
     try {
       await Promise.allSettled(running.values());
+      // A change waiting to sync was made under the old settings.
+      const edited = message.type === "save" ? message.profile?.id : message.id;
+      cancelChange(edited);
+      changedWhileSyncing.delete(edited);
       if (message.type === "save") return await save(message.profile);
       if (typeof message.id !== "string") throw new Error("Invalid profile ID.");
       const list = await profiles();

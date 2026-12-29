@@ -172,6 +172,11 @@ function fixture(state, children = []) {
     bookmarks: {
       getSubTree: async id => [structuredClone({ id, parentId: "root", children })],
       getChildren: async () => structuredClone(children),
+      getTree: async () => [{ id: "root", children: [{ id: "folder", parentId: "root", children: structuredClone(children) },
+        { id: "elsewhere", parentId: "root", children: [] }] }],
+      onCreated: event(), onRemoved: event(), onChanged: event(), onMoved: event(),
+      // "folder" is the synced folder and "elsewhere" a sibling, both below "root".
+      get: async id => [{ id, ...(id !== "root" && { parentId: ["folder", "elsewhere"].includes(id) ? "root" : "folder" }) }],
       create: async node => {
         const item = { ...node, id: `new${++created}` };
         children.push(item);
@@ -185,6 +190,7 @@ function fixture(state, children = []) {
     const headers = { ETag: `"v${server.version}"` };
     let response;
     if (init.method === "PUT") {
+      await server.beforePut?.();
       server.body = new TextDecoder().decode(init.body);
       response = new Response(null, { status: 204, headers: { ETag: `"v${++server.version}"` } });
     } else {
@@ -420,4 +426,107 @@ backgroundTest("status lists refused URLs, a later success clears the badge, and
   await send("save", { profile: { ...profile, password: "", passphrase: "" } });
   assert.deepEqual((await status()).refused, []);
   assert.match((await send("sync", { id: "p" })).error, /HTTP 400/);
+});
+
+backgroundTest("a bookmark change in a synced folder syncs once after a quiet period", async context => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  // Lets the folder lookup run, then waits for any sync it started.
+  const settle = async () => {
+    for (let turn = 0; turn < 20; turn++) await new Promise(setImmediate);
+    while ((await send("view")).profiles.some(item => item.status.syncing)) await new Promise(setImmediate);
+  };
+  const profiles = [davProfile, { ...davProfile, id: "pull", url: "https://dav.test/b.json", tabUrl: "https://dav.test/b.json",
+    folder: "elsewhere", direction: "pull" }];
+  const f = fixture({ profiles }, [{ id: "1", ...bookmark("one") }]);
+  const send = await f.start();
+  const { onCreated, onRemoved, onMoved } = f.api.bookmarks;
+
+  // A burst of edits restarts the wait, and only the profile whose folder holds the change syncs.
+  onCreated.listener("2", { id: "2", parentId: "folder" });
+  await settle();
+  context.mock.timers.tick(4000);
+  onRemoved.listener("2", { parentId: "folder" });
+  await settle();
+  context.mock.timers.tick(4000);
+  await settle();
+  assert.deepEqual(f.server.statuses, []);
+  context.mock.timers.tick(1000);
+  await settle();
+  assert.deepEqual(f.server.statuses, [404, 204]);
+  assert.equal(f.state["state:p"].error, "");
+  assert.equal(f.state["state:pull"], undefined);
+
+  // A change outside every synced folder, or inside a receive-only one, does not start a sync.
+  onCreated.listener("9", { id: "9", parentId: "elsewhere" });
+  onMoved.listener("9", { parentId: "root", oldParentId: "elsewhere" });
+  await settle();
+  context.mock.timers.tick(10_000);
+  await settle();
+  assert.equal(f.server.statuses.length, 2);
+
+  // Changes during a sync that succeeds are that sync's own writes.
+  let release;
+  f.server.gate = new Promise(resolve => { release = resolve; });
+  const syncing = send("sync", { id: "p" });
+  while (!(await send("view")).profiles[0].status.syncing) await new Promise(setImmediate);
+  onCreated.listener("3", { id: "3", parentId: "folder" });
+  for (let turn = 0; turn < 20; turn++) await new Promise(setImmediate);
+  release();
+  f.server.gate = undefined;
+  assert.equal((await syncing).error, "");
+  const after = f.server.statuses.length;
+  context.mock.timers.tick(10_000);
+  await settle();
+  assert.equal(f.server.statuses.length, after);
+
+  // After a sync that fails, the change may have been the user's, so try again.
+  f.server.gate = new Promise(resolve => { release = resolve; });
+  f.server.down = true;
+  const failing = send("sync", { id: "p" });
+  while (!(await send("view")).profiles[0].status.syncing) await new Promise(setImmediate);
+  onCreated.listener("4", { id: "4", parentId: "folder" });
+  for (let turn = 0; turn < 20; turn++) await new Promise(setImmediate);
+  release();
+  f.server.gate = undefined;
+  assert.match((await failing).error, /HTTP 500/);
+  f.server.down = false;
+  const failed = f.server.statuses.length;
+  context.mock.timers.tick(5000);
+  await settle();
+  assert(f.server.statuses.length > failed);
+  assert.equal(f.state["state:p"].error, "");
+
+  // Sync now covers a change that is still waiting, so no second sync follows.
+  onCreated.listener("5", { id: "5", parentId: "folder" });
+  await settle();
+  assert.equal((await send("sync", { id: "p" })).error, "");
+  let count = f.server.statuses.length;
+  context.mock.timers.tick(10_000);
+  await settle();
+  assert.equal(f.server.statuses.length, count);
+
+  // A bookmark the user adds while a sync is uploading is sent by a follow-up sync.
+  f.children.push({ id: "5", ...bookmark("five") });
+  f.server.beforePut = async () => {
+    f.server.beforePut = undefined;
+    f.children.push({ id: "6", ...bookmark("six") });
+    onCreated.listener("6", { id: "6", parentId: "folder" });
+    for (let turn = 0; turn < 20; turn++) await new Promise(setImmediate);
+  };
+  assert.equal((await send("sync", { id: "p" })).error, "");
+  assert(f.server.body.includes("example.test/five") && !f.server.body.includes("example.test/six"));
+  context.mock.timers.tick(5000);
+  await settle();
+  assert(f.server.body.includes("example.test/six"));
+
+  // Switching to receive-only before the wait ends cancels the sync, which would have removed the new bookmark.
+  f.children.push({ id: "7", ...bookmark("seven") });
+  onCreated.listener("7", { id: "7", parentId: "folder" });
+  await settle();
+  await send("save", { profile: { ...davProfile, direction: "pull", password: "", passphrase: "" } });
+  count = f.server.statuses.length;
+  context.mock.timers.tick(10_000);
+  await settle();
+  assert.equal(f.server.statuses.length, count);
+  assert(f.children.some(node => node.id === "7"));
 });
