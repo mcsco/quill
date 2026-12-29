@@ -4,11 +4,17 @@ import { syncProfile } from "./sync.js";
 
 const api = globalThis.browser ?? globalThis.chrome;
 const prefix = "quill:";
-const storageVersion = 1;
+const storageVersion = 2;
 const stateKey = id => `state:${id}`;
+// Bookmark trees live under their own keys, so status reads and most checkpoints never touch them.
+const parts = ["base", "pending", "backups"];
+const profileKeys = id => [stateKey(id), ...parts.map(name => `${name}:${id}`)];
+const cacheKey = id => `cache:${id}`;
 const running = new Map();
 const caches = new Map();
 let queue = Promise.resolve();
+let badge = Promise.resolve();
+let keepAlive;
 let initialDevice;
 
 /**
@@ -24,6 +30,92 @@ function enqueue(task) {
 
 async function profiles() {
   return (await api.storage.local.get("profiles")).profiles ?? [];
+}
+
+// Version 1 kept the trees inside the state object, with a single `backup` at first.
+const inline = state => Boolean(state) && [...parts, "backup"].some(name => name in state);
+
+async function readState(id) {
+  const data = await api.storage.local.get(profileKeys(id));
+  const { backupTimes, backup, ...state } = data[stateKey(id)] ?? {};
+  return {
+    ...state,
+    base: state.base ?? data[`base:${id}`] ?? null,
+    pending: state.pending ?? data[`pending:${id}`] ?? null,
+    backups: [...(state.backups ?? data[`backups:${id}`] ?? []), ...(backup ? [backup] : [])],
+  };
+}
+
+const countBookmarks = nodes => nodes.reduce((count, node) => count + (node.url ? 1 : countBookmarks(node.children)), 0);
+
+function stateChanges(id, stored, next) {
+  const { base, pending, backups, ...small } = next;
+  const changes = {};
+  if (base !== stored.base) changes[`base:${id}`] = base;
+  if (pending !== stored.pending) changes[`pending:${id}`] = pending;
+  // Sync copies the list, so compare the backups themselves.
+  const sameBackups = backups.length === stored.backups?.length &&
+    backups.every((backup, index) => backup === stored.backups[index]);
+  if (!sameBackups) changes[`backups:${id}`] = backups;
+  if (!sameBackups || base !== stored.base || Object.keys({ ...stored, ...small })
+    .some(name => !parts.includes(name) && name !== "bookmarkCount" && stored[name] !== small[name])) {
+    // The count lets the status view describe the base without loading it.
+    changes[stateKey(id)] = { ...small, bookmarkCount: base ? countBookmarks(base) : null,
+      backupTimes: backups.map(item => item.createdAt) };
+  }
+  return changes;
+}
+
+// Only call this while no sync is running for the profile.
+async function migrateState(id) {
+  const key = stateKey(id);
+  if (inline((await api.storage.local.get(key))[key])) {
+    await api.storage.local.set(stateChanges(id, {}, await readState(id)));
+  }
+}
+
+async function loadCache(id) {
+  let cache = caches.get(id);
+  try {
+    const saved = cache ? undefined : (await api.storage.session?.get(cacheKey(id)))?.[cacheKey(id)];
+    if (saved) cache = JSON.parse(saved);
+  } catch (error) {
+    console.error(error);
+  }
+  cache ??= { dav: {}, nextcloud: {} };
+  caches.delete(id);
+  caches.set(id, cache);
+  if (caches.size > 4) caches.delete(caches.keys().next().value);
+  return cache;
+}
+
+async function saveCache(id, cache) {
+  try {
+    // Chromium sorts the property names of stored objects, so store text to keep their order.
+    await api.storage.session?.set({ [cacheKey(id)]: JSON.stringify(cache) });
+  } catch {
+    // The cache only saves work. Without room for it, the next sync reads the server again.
+    await api.storage.session.remove(cacheKey(id)).catch(console.error);
+  }
+}
+
+async function clearCache(id) {
+  caches.delete(id);
+  await api.storage.session?.remove(cacheKey(id));
+}
+
+// Updates run in order so a slower earlier read cannot replace a newer badge.
+function updateBadge() {
+  badge = badge.then(async () => {
+    if (!api.action) return;
+    const keys = (await profiles()).map(profile => stateKey(profile.id));
+    const states = keys.length ? await api.storage.local.get(keys) : {};
+    const problem = keys.some(key => states[key]?.error || states[key]?.review);
+    if (problem) await api.action.setBadgeBackgroundColor({ color: "#b3261e" });
+    await api.action.setBadgeText({ text: problem ? "!" : "" });
+    await api.action.setTitle({ title: problem ? "Quill: sync needs attention" : "Quill" });
+  }).catch(console.error);
+  return badge;
 }
 
 async function device() {
@@ -67,17 +159,23 @@ async function restoreSchedules() {
   if ((data.storageVersion ?? 0) > storageVersion) {
     throw new Error("Quill storage requires a newer extension version.");
   }
-  if (data.storageVersion !== storageVersion) await api.storage.local.set({ storageVersion });
   const list = data.profiles ?? [];
+  if (list.some(profile => inline(data[stateKey(profile.id)]))) {
+    await Promise.allSettled(running.values());
+    for (const profile of list) await migrateState(profile.id);
+  }
+  if (data.storageVersion !== storageVersion) await api.storage.local.set({ storageVersion });
   const ids = new Set(list.map(profile => profile.id));
   for (const alarm of await api.alarms.getAll()) {
     if (alarm.name.startsWith(prefix) && !ids.has(alarm.name.slice(prefix.length))) {
       await api.alarms.clear(alarm.name);
     }
   }
-  const orphaned = Object.keys(data).filter(key => key.startsWith("state:") && !ids.has(key.slice(6)));
+  const orphaned = Object.keys(data).filter(key => /^(state|base|pending|backups):/.test(key) &&
+    !ids.has(key.slice(key.indexOf(":") + 1)));
   if (orphaned.length) await api.storage.local.remove(orphaned);
   for (const profile of list) await schedule(profile);
+  await updateBadge();
   await cleanPermissions(list);
 }
 
@@ -118,8 +216,11 @@ async function save(input) {
   else list.push(profile);
   const updates = { profiles: list, storageVersion };
   if (old) {
-    const key = stateKey(profile.id);
-    const state = (await api.storage.local.get(key))[key] ?? {};
+    await migrateState(profile.id);
+    const stored = await readState(profile.id);
+    const state = { ...stored };
+    // Saving is how the user retries bookmarks that Nextcloud refused.
+    delete state.refused;
     if (!same(bookmarkScope(old), bookmarkScope(profile))) {
       state.base = null;
       state.pending = null;
@@ -135,41 +236,48 @@ async function save(input) {
       state.fileSeen = false;
       state.revision = 0;
       state.devices = [];
+      state.tabsTruncated = null;
       delete state.syncedAt;
       delete state.error;
     }
-    if (profile.tabMode === "off") state.devices = [];
-    updates[key] = state;
+    if (profile.tabMode === "off") {
+      state.devices = [];
+      state.tabsTruncated = null;
+    }
+    if (profile.direction === "pull") state.tabsTruncated = null;
+    Object.assign(updates, stateChanges(profile.id, stored, state));
+    await clearCache(profile.id);
   }
   await api.storage.local.set(updates);
-  caches.delete(profile.id);
   await schedule(profile);
   return publicProfile(profile);
 }
 
 async function run(profile, peers, approval) {
-  const key = stateKey(profile.id);
-  let state = (await api.storage.local.get(key))[key] ?? {};
+  const { id } = profile;
+  await migrateState(id);
+  let state = await readState(id);
   if (approval && state.review?.token !== approval) {
     throw new Error("This deletion review has changed. Run sync again to review the current changes.");
   }
-  const cache = caches.get(profile.id) ?? { dav: {}, nextcloud: {} };
-  caches.delete(profile.id);
-  caches.set(profile.id, cache);
-  if (caches.size > 4) caches.delete(caches.keys().next().value);
+  async function store(next) {
+    await api.storage.local.set(stateChanges(id, state, next));
+    state = next;
+  }
+  const cache = await loadCache(id);
+  const cached = () => [cache.dav.file, cache.nextcloud.hash, cache.nextcloud.tree];
+  const before = cached();
+  let result;
   try {
     const synced = await syncProfile(api, profile, state, await device(), undefined, {
-      approval, peers, cache,
-      async checkpoint(next) {
-        await api.storage.local.set({ [key]: next });
-        state = next;
-      },
+      approval, peers, cache, checkpoint: store,
     });
-    state = { ...synced, error: "" };
+    result = { ...synced, error: "" };
   } catch (error) {
-    state = { ...state, error: error.message || "Sync failed." };
+    result = { ...state, error: error.message || "Sync failed." };
   }
-  await api.storage.local.set({ [key]: state });
+  await store(result);
+  if (cached().some((value, index) => value !== before[index])) await saveCache(id, cache);
   return visibleStatus(profile, state);
 }
 
@@ -191,20 +299,31 @@ async function startSync(id, { scheduled = false, approval } = {}) {
       if (approval) throw new Error("A sync is already running for this profile. Try again when it completes.");
       return { task: running.get(id) };
     }
-    const task = run(profile, list.filter(item => item !== profile), approval).finally(() => {
+    const task = run(profile, list.filter(item => item !== profile), approval).finally(async () => {
       running.delete(id);
+      if (!running.size) {
+        clearInterval(keepAlive);
+        keepAlive = undefined;
+      }
       api.runtime.sendMessage?.({ type: "syncSettled", id }).catch(() => {});
+      await updateBadge();
     });
     running.set(id, task);
+    // Chromium stops a worker after 30 seconds without an extension API call, and fetch does not count.
+    keepAlive ??= setInterval(() => api.runtime.getPlatformInfo().catch(() => {}), 20_000);
     return { task };
   });
   return reservation.task;
 }
 
 function visibleStatus(profile, state) {
+  const backups = state.backupTimes ??
+    [...(state.backups ?? []), ...(state.backup ? [state.backup] : [])].map(item => item.createdAt);
   return {
     error: state.error, syncedAt: state.syncedAt, review: state.review,
-    hasBackup: Boolean(state.backup),
+    hasBackup: backups.length > 0, backups, tabsTruncated: state.tabsTruncated ?? null,
+    refused: state.refused ?? [],
+    bookmarks: state.bookmarkCount ?? null, tabsPublished: state.tabsPublished ?? null,
     devices: canPull(profile.direction) && profile.tabMode !== "off" ? state.devices : [],
   };
 }
@@ -235,12 +354,14 @@ api.alarms.onAlarm.addListener(alarm => {
 async function view(settings) {
   const list = await profiles();
   const states = list.length ? await api.storage.local.get(list.map(item => stateKey(item.id))) : {};
+  const alarms = new Map((await api.alarms.getAll()).map(alarm => [alarm.name, alarm.scheduledTime]));
   return {
     device: await device(),
     profiles: list.map(profile => ({
       profile: settings ? publicProfile(profile) : { id: profile.id, name: profile.name, paused: profile.paused,
         direction: profile.direction, tabMode: profile.tabMode },
-      status: { ...visibleStatus(profile, states[stateKey(profile.id)] ?? {}), syncing: running.has(profile.id) },
+      status: { ...visibleStatus(profile, states[stateKey(profile.id)] ?? {}), syncing: running.has(profile.id),
+        nextSync: alarms.get(prefix + profile.id) ?? null },
     })),
   };
 }
@@ -258,8 +379,10 @@ async function handle(message) {
   }
   if (message.type === "backup") {
     if (typeof message.id !== "string") throw new Error("Invalid profile ID.");
-    const key = stateKey(message.id);
-    return (await api.storage.local.get(key))[key]?.backup ?? null;
+    const { createdAt } = message;
+    if (createdAt !== undefined && !Number.isFinite(createdAt)) throw new Error("Invalid backup date.");
+    const { backups } = await readState(message.id);
+    return (createdAt === undefined ? backups[0] : backups.find(item => item.createdAt === createdAt)) ?? null;
   }
   return enqueue(async () => {
     if (message.type === "device") {
@@ -276,12 +399,14 @@ async function handle(message) {
       if (typeof message.id !== "string") throw new Error("Invalid profile ID.");
       const list = await profiles();
       if (!list.some(item => item.id === message.id)) throw new Error("This profile was removed.");
-      const key = stateKey(message.id);
-      await api.storage.local.set({ profiles: list.filter(item => item.id !== message.id), [key]: null });
-      caches.delete(message.id);
+      const keys = profileKeys(message.id);
+      await clearCache(message.id);
+      await api.storage.local.set({ profiles: list.filter(item => item.id !== message.id),
+        ...Object.fromEntries(keys.map(key => [key, null])) });
       await api.alarms.clear(prefix + message.id);
-      await api.storage.local.remove(key);
+      await api.storage.local.remove(keys);
     } finally {
+      await updateBadge();
       await cleanPermissions(await profiles());
     }
   });

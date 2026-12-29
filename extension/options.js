@@ -1,7 +1,8 @@
 import { endpoint, fileUrl, originPattern, canPull, profileOrigins, validateProfile } from "./model.js";
 
 import { currentTabs } from "./sync.js";
-import { action, api, byId, element, renderTabs, send, showStatus, statusText } from "./ui.js";
+import { setupHelp } from "./help.js";
+import { action, api, byId, element, refusedText, renderTabs, send, showStatus, statusText, tabLimitText } from "./ui.js";
 
 const form = /** @type {HTMLFormElement} */ (byId("profile-form"));
 /** @typedef {"name" | "url" | "username" | "password" | "remoteFolder" | "tabUrl" | "interval" |
@@ -24,6 +25,7 @@ const addButton = /** @type {HTMLButtonElement} */ (byId("add"));
 const tabsButton = /** @type {HTMLButtonElement} */ (byId("show-tabs"));
 const deviceField = /** @type {HTMLInputElement} */ (byId("device"));
 const remotePicker = /** @type {HTMLSelectElement} */ (byId("remote-folders"));
+const backupPicker = /** @type {HTMLSelectElement} */ (byId("backup-date"));
 const removeDialog = /** @type {HTMLDialogElement} */ (byId("remove-dialog"));
 
 function toggleOptions() {
@@ -104,17 +106,54 @@ function renderNavigation() {
   const list = byId("profiles");
   list.replaceChildren();
   for (const { profile } of records) {
-    const button = action(profile.name, () => selectProfile(profile.id), "profile-link");
+    const button = action(profile.name, () => {
+      // Only the open profile is kept current, so read the status of the one being opened.
+      if (selectProfile(profile.id)) refreshStatus();
+    }, "tab");
     if (profile.id === active) button.setAttribute("aria-current", "page");
-    button.append(element("span", profile.backend === "webdav" ? "WebDAV" : "Nextcloud Bookmarks", "hint"));
+    button.title = profile.backend === "webdav" ? "WebDAV" : "Nextcloud Bookmarks";
     list.append(button);
   }
-  if (!records.length) list.append(element("p", "No saved profiles", "hint"));
+  if (active) addButton.removeAttribute("aria-current");
+  else addButton.setAttribute("aria-current", "page");
+}
+
+function renderSummary(record) {
+  const pill = byId("status-pill");
+  pill.hidden = !record;
+  if (!record) return showStatus(byId("status-detail"), "");
+  const { profile, status: info } = record;
+  const [state, label] = info.syncing ? ["busy", "Syncing…"]
+    : info.error || info.review ? ["attention", "Needs attention"]
+      : profile.paused ? ["idle", "Paused"]
+        : info.syncedAt ? ["ok", "Up to date"] : ["idle", "Not synced yet"];
+  pill.dataset.state = state;
+  pill.textContent = label;
+  const count = (number, one, many) => `${number.toLocaleString()} ${number === 1 ? one : many}`;
+  const others = info.devices?.length ?? 0;
+  showStatus(byId("status-detail"), [
+    profile.folder && info.bookmarks != null && count(info.bookmarks, "bookmark", "bookmarks"),
+    profile.tabMode !== "off" && profile.direction !== "pull" && info.tabsPublished != null &&
+      count(info.tabsPublished, "tab shared", "tabs shared"),
+    others && `tabs from ${count(others, "other device", "other devices")}`,
+    info.nextSync && !profile.paused &&
+      `next sync at ${new Date(info.nextSync).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`,
+  ].filter(Boolean).join(" · "));
 }
 
 function markDirty(value = true) {
   dirty = value;
   updateActions();
+}
+
+function renderBackups(times) {
+  byId("backups").hidden = !times.length;
+  const values = times.map(String);
+  if (values.join() === [...backupPicker.options].map(option => option.value).join()) return;
+  // Keep an older backup the user picked. Otherwise select the newest.
+  const chosen = backupPicker.selectedIndex > 0 ? backupPicker.value : "";
+  backupPicker.replaceChildren(...times.map(time => new Option(new Date(time).toLocaleString(), String(time))));
+  if (values.includes(chosen)) backupPicker.value = chosen;
 }
 
 function updateActions() {
@@ -124,7 +163,11 @@ function updateActions() {
   syncButton.textContent = info?.syncing ? "Syncing…" : "Sync now";
   syncButton.title = dirty ? "Save your profile changes before syncing." : "";
   approveButton.disabled = pending || dirty || Boolean(info?.syncing);
-  byId("backup").hidden = !info?.hasBackup;
+  byId("unsaved").hidden = !dirty;
+  renderSummary(record);
+  renderBackups(info?.backups ?? []);
+  showStatus(byId("tab-limit"), tabLimitText(info?.tabsTruncated));
+  showStatus(byId("refused"), refusedText(info?.refused));
   byId("review").hidden = !info?.review;
   if (info?.review) {
     const { browser, server } = info.review;
@@ -275,8 +318,8 @@ approveButton.addEventListener("click", () => {
   if (review) work(() => runSync(review.token));
 });
 byId("backup").addEventListener("click", () => work(async () => {
-  const backup = await send("backup", { id: active });
-  if (!backup) throw new Error("There is no bookmark backup for this profile.");
+  const backup = await send("backup", { id: active, createdAt: Number(backupPicker.value) });
+  if (!backup) throw new Error("This bookmark backup is no longer available.");
   const escape = value => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;").replaceAll('"', "&quot;");
   function nodes(items) {
@@ -297,7 +340,10 @@ ${nodes([{ title: "Browser before sync", children: backup.browser }, { title: "S
   const url = URL.createObjectURL(new Blob([html], { type: "text/html" }));
   const link = document.createElement("a");
   link.href = url;
-  link.download = `quill-backup-${new Date(backup.createdAt).toISOString().slice(0, 10)}.html`;
+  // Local time, to match the list.
+  const date = new Date(backup.createdAt);
+  const stamp = new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 19).replaceAll(":", "-");
+  link.download = `quill-backup-${stamp}.html`;
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }));
@@ -427,5 +473,31 @@ async function initialize() {
   const initial = records.find(entry => encodeURIComponent(entry.profile.id) === requested) ?? records[0];
   selectProfile(initial?.profile.id, true);
 }
+
+const deviceToggle = byId("device-toggle");
+deviceToggle.addEventListener("click", () => {
+  const form = byId("device-form");
+  form.hidden = !form.hidden;
+  deviceToggle.setAttribute("aria-expanded", String(!form.hidden));
+  if (!form.hidden) deviceField.focus();
+});
+
+const themeButtons = /** @type {NodeListOf<HTMLButtonElement>} */ (document.querySelectorAll("[data-theme-choice]"));
+function showTheme() {
+  const theme = localStorage.getItem("theme") ?? "system";
+  for (const button of themeButtons) button.setAttribute("aria-pressed", String(button.dataset.themeChoice === theme));
+}
+for (const button of themeButtons) {
+  button.addEventListener("click", () => {
+    // theme.js reads this before each Quill page paints.
+    if (button.dataset.themeChoice === "system") localStorage.removeItem("theme");
+    else localStorage.setItem("theme", button.dataset.themeChoice);
+    /** @type {any} */ (globalThis).applyTheme();
+    showTheme();
+  });
+}
+addEventListener("storage", showTheme);
+showTheme();
+setupHelp(byId("help-text"), () => fields.backend.value);
 
 initialize().catch(error => showStatus(status, error.message, true));

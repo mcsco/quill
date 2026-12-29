@@ -1,23 +1,36 @@
 import { aligned, keyed, plain, same, treeEqual, validTree, webUrl } from "./model.js";
 import { checkResponse, readJSON, rejectedWrite, request } from "./storage.js";
 
-function browserNode(node, budget, depth = 0) {
+function browserNode(node, budget, uniqueUrls, depth = 0) {
   if (--budget.remaining < 0 || depth > 100) throw new Error("The selected browser folder exceeds Quill’s item limits.");
   const url = webUrl(node.url);
-  if (node.unmodifiable || node.type === "separator" || (node.url !== undefined && !url)) {
+  if (node.unmodifiable || node.type === "separator" || (node.url !== undefined && !url) || url?.length > 8192) {
     return { id: node.id, skip: true };
   }
   return url ? { id: node.id, title: node.title, url }
-    : { id: node.id, title: node.title, children: (node.children ?? []).map(child => browserNode(child, budget, depth + 1)) };
+    : { id: node.id, title: node.title, children: browserNodes(node.children ?? [], budget, uniqueUrls, depth + 1) };
+}
+
+function browserNodes(nodes, budget, uniqueUrls, depth = 0) {
+  const urls = new Set();
+  return nodes.map(node => {
+    const item = browserNode(node, budget, uniqueUrls, depth);
+    if (!uniqueUrls || !item.url) return item;
+    if (urls.has(item.url)) return { id: item.id, skip: true, duplicate: item.url };
+    urls.add(item.url);
+    return item;
+  });
 }
 
 export class BrowserBookmarks {
   /** @type {(() => Promise<void>) | undefined} */
   beforeMutation;
 
-  constructor(api, indexesAfterRemoval = false) {
+  // With uniqueUrls, only the first bookmark for a URL in each folder is managed.
+  constructor(api, indexesAfterRemoval = false, uniqueUrls = false) {
     this.api = api;
     this.indexesAfterRemoval = indexesAfterRemoval;
+    this.uniqueUrls = uniqueUrls;
   }
 
   async read(id) {
@@ -31,7 +44,7 @@ export class BrowserBookmarks {
       throw new Error("The selected browser folder is unavailable or read-only.");
     }
     const budget = { remaining: 20_000 };
-    const nodes = root.children.map(node => browserNode(node, budget));
+    const nodes = browserNodes(root.children, budget, this.uniqueUrls);
     if (!validTree(plain(nodes))) throw new Error("The selected browser folder exceeds Quill’s item limits.");
     return nodes;
   }
@@ -80,20 +93,34 @@ export class BrowserBookmarks {
     const keep = new Set();
     for (let id = tails.at(-1); id !== undefined; id = predecessor.get(id)) keep.add(id);
 
+    const place = async (id, before) => {
+      const from = actual.indexOf(id);
+      const insertion = from < before ? before - 1 : before;
+      if (from === insertion) return;
+      // Chromium indexes the original list, Firefox indexes after the removal.
+      const destination = this.indexesAfterRemoval ? insertion : before;
+      await this.beforeMutation?.();
+      await this.api.move(id, { parentId: parent, index: destination });
+      actual.splice(insertion, 0, ...actual.splice(from, 1));
+    };
+    // An excluded duplicate must never precede its managed copy, even between two moves.
+    // Otherwise a sync after an interruption would manage the duplicate instead.
+    const duplicates = new Map();
+    if (this.uniqueUrls) {
+      const managedUrls = new Map(children.filter(node => node.url && positions.has(node.id)).map(node => [webUrl(node.url), node.id]));
+      for (const node of children) {
+        const first = node.url && !node.unmodifiable && !positions.has(node.id) && managedUrls.get(webUrl(node.url));
+        if (first) duplicates.set(first, [...(duplicates.get(first) ?? []), node.id]);
+      }
+    }
     let next = null;
     for (let index = targetIds.length - 1; index >= 0; index--) {
       const id = targetIds[index];
       if (!keep.has(id)) {
-        const from = actual.indexOf(id);
         const before = next === null ? actual.length : actual.indexOf(next);
-        const insertion = from < before ? before - 1 : before;
-        if (from !== insertion) {
-          // Chromium indexes the original list, Firefox indexes after the removal.
-          const destination = this.indexesAfterRemoval ? insertion : before;
-          await this.beforeMutation?.();
-          await this.api.move(id, { parentId: parent, index: destination });
-          actual.splice(insertion, 0, ...actual.splice(from, 1));
-        }
+        const overtaken = (duplicates.get(id) ?? []).filter(copy => actual.indexOf(copy) < before);
+        for (const copy of overtaken) await place(copy, before);
+        await place(id, overtaken.length ? actual.indexOf(overtaken[0]) : before);
       }
       next = id;
     }
@@ -162,6 +189,13 @@ export async function checkNextcloudScope(adapter, profile, others) {
   }
 }
 
+// Bookmarks also answers 400 for a missing permission, a reached limit, or a database error, so read its reason.
+async function refusesUrl(response) {
+  if (response.status !== 400) return response.status === 414 || response.status === 422;
+  const reason = await readJSON(response, "Nextcloud Bookmarks").catch(() => null);
+  return /\bURL\b/i.test(JSON.stringify(reason?.data));
+}
+
 export class NextcloudBookmarks {
   index = new Map();
   /** @type {(() => Promise<(() => Promise<void>) | undefined>) | undefined} */
@@ -179,7 +213,8 @@ export class NextcloudBookmarks {
       method, ...(body !== undefined && { headers: { "Content-Type": "application/json" }, body }),
     });
     if (rejectedWrite(response.status)) await undo?.();
-    checkResponse(response, "Nextcloud Bookmarks");
+    const refused = /^bookmark(\?|$)/.test(path) && await refusesUrl(response);
+    checkResponse(response, "Nextcloud Bookmarks", { refused });
     const result = await readJSON(response, "Nextcloud Bookmarks");
     if (result?.status !== "success") throw new Error("Nextcloud Bookmarks rejected the operation.");
     return result;
@@ -241,7 +276,7 @@ export class NextcloudBookmarks {
         ids.add(identity);
         if (node.type === "bookmark") {
           const url = webUrl(node.url ?? node.target);
-          if (!url || url.length > 8192 || urls.has(url)) result.push({ id, type: node.type, skip: true, ...(url && { alias: url }) });
+          if (!url || url.length > 8192 || urls.has(url)) result.push({ id, type: node.type, skip: true, ...(urls.has(url) && { alias: url }) });
           else {
             urls.add(url);
             result.push({ id, title: node.title, url });
@@ -287,6 +322,16 @@ export class NextcloudBookmarks {
       return { ...node, id: remoteId(item?.id) };
     }
     // Nextcloud bookmarks have one ID and can belong to multiple folders.
+    try {
+      return await this.createBookmark(parent, node);
+    } catch (error) {
+      // Name the bookmark, and pass on a URL the server refuses so the next sync can exclude it.
+      throw Object.assign(new Error(`${error.message} Bookmark: ${node.url.slice(0, 200)}`),
+        error.refused && { refused: node.url });
+    }
+  }
+
+  async createBookmark(parent, node) {
     const existing = await this.bookmarkByUrl(node.url);
     if (existing) {
       await this.call(`folder/${parent}/bookmarks/${existing.id}`, "POST");
@@ -332,6 +377,44 @@ export class NextcloudBookmarks {
   }
 }
 
+function titlesByUrl(nodes, titles = new Map()) {
+  for (const node of nodes) {
+    if (node.children) titlesByUrl(node.children, titles);
+    else if (titles.has(node.url)) titles.get(node.url).add(node.title);
+    else titles.set(node.url, new Set([node.title]));
+  }
+  return titles;
+}
+
+// Titles by URL of the browser's bookmarks that had another title at the last sync.
+function renamedTitles(browser, base, titles = new Map()) {
+  const previous = keyed(base);
+  for (const [key, node] of aligned(browser, previous)) {
+    const old = previous.get(key);
+    if (node.children) renamedTitles(node.children, old?.children ?? [], titles);
+    else if (old && old.title !== node.title) titles.set(node.url, [...(titles.get(node.url) ?? []), node.title]);
+  }
+  return titles;
+}
+
+// Nextcloud has one title per URL. Prefer the first renamed bookmark's title, then the server's. A new copy is not a rename.
+export function unifyTitles(tree, server, base, browser) {
+  const stored = titlesByUrl(server);
+  let renamed;
+  const chosen = new Map();
+  for (const [url, set] of titlesByUrl(tree)) {
+    if (set.size < 2) continue;
+    renamed ??= renamedTitles(browser, base);
+    const titles = [...set];
+    const current = stored.get(url) ?? new Set();
+    chosen.set(url, renamed.get(url)?.find(title => !current.has(title)) ??
+      titles.find(title => current.has(title)) ?? [...current][0] ?? titles[0]);
+  }
+  const apply = nodes => nodes.map(node => node.children ? { ...node, children: apply(node.children) }
+    : chosen.has(node.url) ? { ...node, title: chosen.get(node.url) } : node);
+  return chosen.size ? apply(tree) : tree;
+}
+
 export function supportedByNextcloud(tree, titles = new Map()) {
   const urls = new Set();
   for (const node of tree) {
@@ -346,6 +429,12 @@ export function supportedByNextcloud(tree, titles = new Map()) {
       titles.set(node.url, node.title);
     }
   }
+}
+
+// Turns bookmarks with these URLs, including extra copies, into excluded items.
+export function excludeUrls(nodes, urls) {
+  return nodes.map(node => urls.includes(node.url ?? node.duplicate ?? node.alias) ? { id: node.id, skip: true }
+    : node.children ? { ...node, children: excludeUrls(node.children, urls) } : node);
 }
 
 function hasSkipped(nodes) {
@@ -367,8 +456,12 @@ export function checkRemovals(before, target) {
     }
     removed += (replacement ? 0 : 1) + checkRemovals(node.children, replacement?.children ?? []);
   }
+  const urls = new Set(target.map(item => item.url));
   for (const node of before) {
-    if (node.alias && !target.some(item => item.url === node.alias)) {
+    if (node.duplicate && !urls.has(node.duplicate)) {
+      throw new Error(`A bookmark scheduled for deletion has duplicates in its browser folder. Delete the extra copies before syncing: ${node.duplicate.slice(0, 200)}`);
+    }
+    if (node.alias && !urls.has(node.alias)) {
       throw new Error("Nextcloud has multiple bookmarks for the same normalized URL. Resolve those duplicates in Nextcloud before deleting that URL.");
     }
   }

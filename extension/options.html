@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Quill Settings</title>
   <link rel="stylesheet" href="ui.css">
+  <script src="theme.js"></script>
   <script type="module" src="options.js"></script>
 </head>
 <body>
@@ -12,35 +13,47 @@
     <div class="masthead-inner">
       <div class="brand"><img class="mark" src="icons/128.png" alt=""> Quill</div>
       <span class="nav-label">Settings</span>
+      <div class="theme-switch" role="group" aria-label="Color theme">
+        <button type="button" data-theme-choice="system" aria-pressed="true">System</button>
+        <button type="button" data-theme-choice="light" aria-pressed="false">Light</button>
+        <button type="button" data-theme-choice="dark" aria-pressed="false">Dark</button>
+      </div>
     </div>
   </header>
-  <main class="layout">
-    <aside aria-label="Profile navigation">
-      <div class="side-heading">
-        <h2>Profiles</h2>
-        <button type="button" class="icon-button" id="add" aria-label="New profile" title="New profile">+</button>
-      </div>
+  <main class="column">
+    <div class="tabs">
       <nav id="profiles" aria-label="Sync profiles"></nav>
-      <form class="device-box" id="device-form">
-        <label for="device">This device</label>
-        <p class="hint">Name shown alongside the tabs you share.</p>
-        <div class="inline">
-          <input id="device" maxlength="60" required>
-          <button class="button small" type="submit">Save</button>
-        </div>
-        <p id="device-status" class="hint" role="status"></p>
-      </form>
-    </aside>
+      <button type="button" class="tab" id="add">+ New profile</button>
+      <button type="button" class="tab" id="device-toggle" aria-expanded="false" aria-controls="device-form">This device</button>
+    </div>
+    <form class="panel device-box" id="device-form" hidden>
+      <div class="field-label"><label for="device">This device</label><button type="button" class="help" data-help="device" aria-label="About this device" aria-expanded="false">?</button></div>
+      <p class="hint">Name shown alongside the tabs you share.</p>
+      <div class="inline">
+        <input id="device" maxlength="60" required>
+        <button class="button small" type="submit">Save</button>
+      </div>
+      <p id="device-status" class="hint" role="status"></p>
+    </form>
     <section class="content" aria-labelledby="heading">
-      <div class="page-heading">
-        <h1 id="heading">New profile</h1>
-        <p id="heading-copy" class="hint">Choose where to sync your bookmarks and tabs.</p>
+      <h1 id="heading">New profile</h1>
+      <section class="panel status-card" aria-label="Sync status">
+        <span class="pill" id="status-pill" hidden></span>
+        <div class="status-text">
+          <p id="heading-copy" class="status-line">Choose where to sync your bookmarks and tabs.</p>
+          <p id="status-detail" class="hint" hidden></p>
+          <p id="tab-limit" class="hint" hidden></p>
+          <p id="refused" class="hint" hidden></p>
+        </div>
         <div class="profile-actions" id="profile-actions" hidden>
           <button type="button" class="button" id="show-tabs">Synced tabs</button>
-          <button type="button" class="button" id="sync">Sync now</button>
-          <button type="button" class="button" id="backup" hidden>Download bookmark backup</button>
+          <button type="button" class="button primary" id="sync">Sync now</button>
+          <div class="inline" id="backups" hidden>
+            <select id="backup-date" aria-label="Backup to download"></select>
+            <button type="button" class="button" id="backup">Download bookmark backup</button>
+          </div>
         </div>
-      </div>
+      </section>
       <p id="status" class="notice" role="status" hidden></p>
       <section id="review" class="panel" aria-labelledby="review-heading" hidden>
         <h2 id="review-heading">Review bookmark deletion</h2>
@@ -52,54 +65,71 @@
         <div id="remote-tabs"></div>
       </section>
       <form id="profile-form">
-        <section class="panel" aria-labelledby="storage-heading">
-          <h2 id="storage-heading">Storage</h2>
+        <div class="step">
+          <div class="step-number" aria-hidden="true">1</div>
+          <section class="panel" aria-labelledby="storage-heading">
+          <h2 id="storage-heading">Where your data lives</h2>
+          <p class="hint lead">Pick the server that stores your bookmarks and tabs. Every device in this profile uses the same one.</p>
           <div class="fields">
-            <label>Profile name <input name="name" placeholder="Personal" maxlength="80" required></label>
-            <label>Backend
-              <select name="backend">
+            <div class="field">
+              <div class="field-label"><label for="f-name">Profile name</label><button type="button" class="help" data-help="name" aria-label="About profile name" aria-expanded="false">?</button></div>
+              <input id="f-name" name="name" placeholder="Personal" maxlength="80" required>
+            </div>
+            <div class="field">
+              <div class="field-label"><label for="f-backend">Backend</label><button type="button" class="help" data-help="backend" aria-label="About backend" aria-expanded="false">?</button></div>
+              <select id="f-backend" name="backend">
                 <option value="webdav">WebDAV</option>
                 <option value="nextcloud">Nextcloud Bookmarks</option>
               </select>
-            </label>
-            <label class="wide"><span id="url-label">WebDAV file URL</span>
-              <input name="url" type="url" placeholder="https://cloud.example.com/path/quill.json" required>
-              <span class="hint" id="url-hint">Use a full file URL. Quill creates the file in an existing folder.</span>
-            </label>
-            <label>Username <input name="username" autocomplete="off"></label>
-            <div>
-              <label>App password <input name="password" type="password" autocomplete="new-password"></label>
+            </div>
+            <div class="field wide">
+              <div class="field-label"><label for="f-url" id="url-label">WebDAV file URL</label><button type="button" class="help" data-help="url" aria-label="About the server address" aria-expanded="false">?</button></div>
+              <input id="f-url" name="url" type="url" placeholder="https://cloud.example.com/path/quill.json" required>
+              <p class="hint" id="url-hint">Use a full file URL. Quill creates the file in an existing folder.</p>
+            </div>
+            <div class="field">
+              <div class="field-label"><label for="f-username">Username</label><button type="button" class="help" data-help="username" aria-label="About username" aria-expanded="false">?</button></div>
+              <input id="f-username" name="username" autocomplete="off">
+            </div>
+            <div class="field">
+              <div class="field-label"><label for="f-password">App password</label><button type="button" class="help" data-help="password" aria-label="About app password" aria-expanded="false">?</button></div>
+              <input id="f-password" name="password" type="password" autocomplete="new-password">
               <p class="hint" id="password-saved" hidden>A password is saved for this account.</p>
               <label class="check secondary-row" id="clear-password" hidden><input name="clearPassword" type="checkbox"> Clear saved password</label>
             </div>
           </div>
-        </section>
-        <section class="panel" aria-labelledby="scope-heading">
+          </section>
+        </div>
+        <div class="step">
+          <div class="step-number" aria-hidden="true">2</div>
+          <section class="panel" aria-labelledby="scope-heading">
           <h2 id="scope-heading">What to sync</h2>
+          <p class="hint lead">Choose a bookmark folder, open tabs, or both.</p>
           <div class="fields">
-            <label class="wide">Browser bookmark folder
+            <div class="field wide">
+              <div class="field-label"><label for="folders">Browser bookmark folder</label><button type="button" class="help" data-help="folder" aria-label="About browser bookmark folder" aria-expanded="false">?</button></div>
               <select name="folder" id="folders"></select>
-              <span class="hint">Includes subfolders and HTTP or HTTPS bookmarks.</span>
-            </label>
-            <div class="wide" id="nextcloud-folder" hidden>
-              <label>Nextcloud Bookmarks folder ID
-                <input name="remoteFolder" inputmode="numeric" placeholder="Select a folder below or enter its ID">
-              </label>
+              <p class="hint">Includes subfolders and HTTP or HTTPS bookmarks.</p>
+            </div>
+            <div class="field wide" id="nextcloud-folder" hidden>
+              <div class="field-label"><label for="f-remoteFolder">Nextcloud Bookmarks folder ID</label><button type="button" class="help" data-help="remoteFolder" aria-label="About Nextcloud Bookmarks folder" aria-expanded="false">?</button></div>
+              <input id="f-remoteFolder" name="remoteFolder" inputmode="numeric" placeholder="Select a folder below or enter its ID">
               <div class="inline secondary-row">
                 <button type="button" class="button small" id="find-folders">Find folders</button>
                 <select id="remote-folders" aria-label="Available Nextcloud folders" hidden></select>
               </div>
               <p class="hint">Create a dedicated folder in the Nextcloud Bookmarks app first.</p>
             </div>
-            <label class="wide">Open tabs
-              <select name="tabMode">
+            <div class="field wide">
+              <div class="field-label"><label for="f-tabMode">Open tabs</label><button type="button" class="help" data-help="tabMode" aria-label="About open tabs" aria-expanded="false">?</button></div>
+              <select id="f-tabMode" name="tabMode">
                 <option value="off">Off</option>
                 <option value="all">All web tabs</option>
                 <option value="pinned">Pinned web tabs</option>
                 <option value="selected">Selected tab URLs</option>
               </select>
-              <span class="hint">Open incoming tabs on demand from the toolbar menu.</span>
-            </label>
+              <p class="hint">Open incoming tabs on demand from the toolbar menu.</p>
+            </div>
             <div id="tab-picker" class="wide" hidden>
               <div class="side-heading">
                 <h3>Choose URLs to share</h3>
@@ -108,35 +138,49 @@
               <div class="picker-list" id="tab-choices"></div>
               <p class="hint">A selected URL is shared whenever it is open on this device.</p>
             </div>
-            <label class="wide" id="nextcloud-tabs" hidden>Nextcloud Files WebDAV URL for tabs
-              <input name="tabUrl" type="url" placeholder="https://cloud.example.com/remote.php/dav/files/you/quill-tabs.json">
-              <span class="hint">Use this same tab file URL on each device.</span>
-            </label>
+            <div class="field wide" id="nextcloud-tabs" hidden>
+              <div class="field-label"><label for="f-tabUrl">Nextcloud Files WebDAV URL for tabs</label><button type="button" class="help" data-help="tabUrl" aria-label="About the tab file URL" aria-expanded="false">?</button></div>
+              <input id="f-tabUrl" name="tabUrl" type="url" placeholder="https://cloud.example.com/remote.php/dav/files/you/quill-tabs.json">
+              <p class="hint">Use this same tab file URL on each device.</p>
+            </div>
           </div>
-        </section>
-        <section class="panel" aria-labelledby="rules-heading">
-          <h2 id="rules-heading">Sync rules</h2>
+          </section>
+        </div>
+        <div class="step">
+          <div class="step-number" aria-hidden="true">3</div>
+          <section class="panel" aria-labelledby="rules-heading">
+          <h2 id="rules-heading">How it syncs</h2>
+          <p class="hint lead">Direction, schedule and encryption. A sync that would remove many bookmarks always waits for your approval.</p>
           <div class="fields">
-            <label>Direction
-              <select name="direction">
+            <div class="field">
+              <div class="field-label"><label for="f-direction">Direction</label><button type="button" class="help" data-help="direction" aria-label="About direction" aria-expanded="false">?</button></div>
+              <select id="f-direction" name="direction">
                 <option value="both">Bidirectional</option>
                 <option value="push">Send only</option>
                 <option value="pull">Receive only</option>
               </select>
-            </label>
-            <label>Interval in minutes <input name="interval" type="number" value="15" min="1" max="1440" required></label>
+            </div>
+            <div class="field">
+              <div class="field-label"><label for="f-interval">Interval in minutes</label><button type="button" class="help" data-help="interval" aria-label="About interval" aria-expanded="false">?</button></div>
+              <input id="f-interval" name="interval" type="number" value="15" min="1" max="1440" required>
+            </div>
             <p id="direction-hint" class="hint wide"></p>
-            <label class="wide" id="encryption">WebDAV encryption passphrase <span class="optional">Optional</span>
-              <input name="passphrase" type="password" minlength="12" autocomplete="new-password">
-              <span class="hint" id="encryption-hint">Use the same passphrase on every device. Set it before the first sync to a new file.</span>
-            </label>
+            <div class="field wide" id="encryption">
+              <div class="field-label"><label for="f-passphrase">WebDAV encryption passphrase <span class="optional">Optional</span></label><button type="button" class="help" data-help="passphrase" aria-label="About encryption passphrase" aria-expanded="false">?</button></div>
+              <input id="f-passphrase" name="passphrase" type="password" minlength="12" autocomplete="new-password">
+              <p class="hint" id="encryption-hint">Use the same passphrase on every device. Set it before the first sync to a new file.</p>
+            </div>
             <label class="check wide" id="clear-passphrase" hidden><input name="clearPassphrase" type="checkbox"> Clear saved passphrase</label>
-            <label class="check wide"><input name="paused" type="checkbox"> Pause scheduled sync</label>
+            <div class="field-label wide">
+              <label class="check"><input name="paused" type="checkbox"> Pause scheduled sync</label><button type="button" class="help" data-help="paused" aria-label="About pausing scheduled sync" aria-expanded="false">?</button>
+            </div>
           </div>
-        </section>
-        <footer class="form-footer">
-          <button type="submit" class="button primary">Save profile</button>
+          </section>
+        </div>
+        <footer class="save-bar">
+          <p class="hint" id="unsaved" hidden>Unsaved changes</p>
           <button type="button" class="button danger" id="remove" hidden>Remove profile</button>
+          <button type="submit" class="button primary">Save profile</button>
         </footer>
       </form>
       <dialog id="remove-dialog">
@@ -149,6 +193,7 @@
           </div>
         </form>
       </dialog>
+      <p id="help-text" class="help-text" role="status" hidden></p>
     </section>
   </main>
 </body>

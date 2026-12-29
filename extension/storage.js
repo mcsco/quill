@@ -90,6 +90,8 @@ async function decode(body, passphrase, url) {
   return { document, revision };
 }
 
+const emptyDocument = () => ({ format: "quill", version: 1, bookmarks: null, devices: [] });
+
 function checkDocument(document) {
   if (document?.format !== "quill" || document.version !== 1 ||
       !(document.bookmarks === null || validTree(document.bookmarks)) ||
@@ -138,24 +140,24 @@ export function request(profile, fetcher = fetch) {
 
 export const rejectedWrite = status => [400, 401, 403, 404, 405, 409, 412, 413, 415, 423].includes(status);
 
-export function checkResponse(response, service) {
+export function checkResponse(response, service, details = {}) {
   if (response.ok) return;
   if (response.status === 401 || response.status === 403) {
     throw new Error(`${service} denied access. Check the credentials and permissions.`);
   }
   if (response.status === 423) throw new Error(`${service} is locked by another operation. Try again shortly.`);
-  throw new Error(`${service} returned HTTP ${response.status}.`);
+  throw Object.assign(new Error(`${service} returned HTTP ${response.status}.`), details);
 }
 
 async function readBody(response, service) {
-  if (!response.body) return "";
+  if (!response.body) return { body: "", size: 0 };
   let size = 0;
   let body = "";
   const reader = response.body.getReader();
   const utf8 = new TextDecoder();
   while (true) {
     const { value, done } = await reader.read();
-    if (done) return body + utf8.decode();
+    if (done) return { body: body + utf8.decode(), size };
     size += value.byteLength;
     if (size > fileLimit) {
       await reader.cancel();
@@ -166,7 +168,7 @@ async function readBody(response, service) {
 }
 
 export async function readJSON(response, service) {
-  return parseJSON(await readBody(response, service), service);
+  return parseJSON((await readBody(response, service)).body, service);
 }
 
 export class WebDAV {
@@ -185,11 +187,14 @@ export class WebDAV {
     if (response.status === 304 && cached) return cached;
     if (response.status === 404) {
       if (this.cache) delete this.cache.file;
-      return { etag: null, revision: 0, document: { format: "quill", version: 1, bookmarks: null, devices: [] } };
+      return { etag: null, revision: 0, document: emptyDocument() };
     }
     checkResponse(response, "WebDAV");
-    const file = { ...await decode(await readBody(response, "WebDAV"), this.passphrase, this.url),
-      etag: webDAVValidator(response.headers) };
+    const { body, size } = await readBody(response, "WebDAV");
+    // A file created in advance has no content yet, but its ETag still guards the first write.
+    const content = response.status === 200 && size === 0 ? { document: emptyDocument(), revision: 0 }
+      : await decode(body, this.passphrase, this.url);
+    const file = { ...content, etag: webDAVValidator(response.headers) };
     if (this.cache) this.cache.file = file;
     return file;
   }

@@ -61,3 +61,79 @@ Next step: in `WebDAV.read` (`extension/storage.js`), treat a 0-byte 200 respons
 The italic Q icon is replaced by a bird with glasses sitting on a book. `assets/icon.svg` is the source for the 32, 48, and 128 px files, and `assets/icon-16.svg` is a simplified, pixel-aligned drawing for 16 px. Export with `rsvg-convert -w <size> <source> -o extension/icons/<size>.png`. The toolbar action previously listed only the 32 px icon, so the manifest now also lists the 16 px one.
 
 User testing in Brave confirmed the toolbar icon but found the old Q still drawn as text in the popup and Settings headers. Both headers now use `icons/128.png`. Both packages were rebuilt and the automated tests passed. The Firefox icon check and Mozilla signing are on hold until the extension is ready for public release. The empty-file fix described above remains open.
+
+## Code review and fixes, 2026-12-29
+
+A full review found no critical data-loss, security, or crash defect, but several smaller defects and performance costs. They were fixed the same day by sub-agents working in batches, each checked by diff review, the test suite, and a two-device fuzz.
+
+Fixed:
+
+- A zero-byte WebDAV file is filled on first sync, using `If-Match` with its ETag.
+- A device publishes at most 1,000 tabs, fewer if the file would pass 5,000. State records `tabsTruncated` (`{ published, open }` or `null`), and Settings and the popup show a notice.
+- Tab snapshots from devices with skewed clocks are kept in the file (`retainSnapshot`) and shown when up to 24 hours ahead.
+- The half-of-total deletion review needs at least 5 removals. The 100 rule is unchanged.
+- The five newest pre-deletion backups are kept, and Settings has a picker to download one.
+- A bookmark whose URL exceeds 8,192 characters is an excluded item instead of blocking the folder.
+- Nextcloud profiles: a second copy of a URL in a browser folder is an excluded item, and differing titles for one URL are unified (new edit, then server title, then first in order). Receive-only stops with an error rather than deleting a URL that still has extra copies.
+- A Nextcloud error while adding a bookmark names the bookmark’s URL.
+- Storage version 2 splits state into `state:<id>` (small), `base:<id>`, `pending:<id>`, and `backups:<id>`. Version 1 data is migrated at startup and before any sync or save. Do not downgrade afterwards.
+- Sync caches persist in `storage.session` under `cache:<id>`, so an idle sync after a worker restart is one conditional request.
+- A 20-second keep-alive runs while any sync is running.
+- The toolbar badge shows “!” while any profile has an error or a pending review.
+
+Validation:
+
+- 44 tests pass. `npm run check` was not run because `node_modules` is absent.
+- Headless Brave 159 passed 13 of 13 scenarios and Firefox 162 passed 11 of 11 against local fixtures, on the final code. The Nextcloud API in these runs is an emulation, and the native permission prompt is pre-granted.
+- Without the keep-alive, Chromium stopped the worker about 35 seconds into a scheduled Nextcloud sync and left the lock held. With it, a 148-second sync completed.
+- Against the live Nextcloud 35.0.4 test account, ten of eleven scenarios passed using the real sync code with a fake browser. Test data was removed and the lock is free.
+- The first-round harness evidence was in the session scratchpad and is superseded by the second round below.
+
+## Second review, 2026-12-29
+
+An independent review of the fixes reproduced four more defects and two smaller ones. All are fixed, along with the refused-URL defect the live test had found.
+
+Fixed:
+
+- Chromium returns stored objects with sorted keys, so text comparisons failed after a worker restart: an idle sync with tabs uploaded again, and a deletion approval was rejected once. The session cache is now stored as JSON text, tabs are compared by field, and review tokens hash normalized trees. A review left pending by the earlier build may need one more review.
+- A retried deletion reuses the attempt’s backup only when it holds every bookmark about to be removed (same URL, title, and folder path). Otherwise another backup is added and the first is kept.
+- Only a response of zero bytes counts as an empty WebDAV file. A file holding only a byte-order mark is rejected.
+- Nextcloud titles: only a renamed existing bookmark counts as an edit. A new copy takes the server’s title, or the first in folder order when the server has none.
+- `BrowserBookmarks.order` moves overtaken duplicates first, so an excluded duplicate never precedes its synced copy between moves.
+- An over-long server URL is a plain excluded item. Only a real normalized duplicate carries `alias`.
+- A URL that Nextcloud refuses (414, 422, or a 400 whose reason mentions the URL, on the bookmark lookup or create) fails one sync, is saved in `state:<id>.refused` (at most 100), and is excluded on every side afterwards. Saving the profile clears the list. Status exposes `refused`, and Settings and the popup show a notice.
+
+Validation on the final code:
+
+- 62 tests pass. `npm run check` was not run because `node_modules` is absent.
+- The browser harness is now in `test/e2e/` (see `test/e2e/README.md`). Headless Brave 159 passed 24 of 24 scenarios and Firefox 162 passed 19 of 19; five scenarios need a service worker and are Chromium only. The Nextcloud API in these runs is an emulation, and the native permission prompt is pre-granted.
+- Each second-round scenario fails on the build from before this round.
+- Unit tests now run with `node --test "test/*.test.js"` (or `npm test`), because a bare `node --test` would also load the harness under `test/`. The seeded two-device WebDAV fuzz is `node test/fuzz/webdav.mjs` and passed 2,000 of 2,000 runs with injected faults. After the move to `test/e2e/`, the full browser run passed again in both browsers.
+- Against the live Nextcloud 35.0.4 test account, 30 of 30 checks passed using the real sync code with a fake browser. Test data was removed and the lock is free.
+- Both packages in `dist/` were rebuilt from the final code.
+
+Still open:
+
+- Each refused URL costs one failed sync before it is excluded, and a 400 for a reached limit or missing permission was not triggered on the live server.
+- A first Nextcloud sync is slow: about 1.6 seconds and two sequential requests per new bookmark on the test server, under the account lock.
+- A worker stopped mid-sync by a browser exit or crash leaves the Nextcloud lock held until the server expires it. Expiry on a real server is untested.
+- An interrupted bidirectional reorder can push the half-finished browser order to the server. No bookmarks or titles are lost.
+- A new copy placed before the original in one folder becomes the synced copy. Telling them apart needs stored browser IDs.
+- Every deletion makes a backup, so five small deletions push out a large deletion’s backup.
+- An unpacked Chromium installation keeps its old worker after the files are replaced until Reload is pressed. A packaged update was not tested.
+- Quill does not probe for WebDAV servers that ignore `If-Match`, and a 101st device publishing tabs would still fail the file check.
+- Whether a manual sync longer than five minutes survives in Chromium is untested.
+
+Next step: decide between faster first Nextcloud syncs and stored browser IDs for duplicate handling.
+
+## Settings redesign, 2026-12-29
+
+Settings is rebuilt as one column of three numbered steps, with profiles as tabs, a status card, and a sticky save bar.
+
+- The status card shows a state pill, the last sync, the bookmark count, shared tabs, other devices, and the next scheduled sync. The background supplies `bookmarks` (kept as `bookmarkCount` in `state:<id>`), `tabsPublished`, and `nextSync` (from the alarm) in each status.
+- A System, Light, and Dark switch stores the choice in `localStorage` under `theme`. `theme.js` applies it before each page paints, and the popup follows it.
+- Each setting has a “?” button. `help.js` holds the descriptions and shows one on hover, focus, or click.
+- Chromium sets a 75% body font size on extension pages, which had shrunk the form controls. `ui.css` now resets it.
+- The page must tolerate a status without the new fields: an unpacked Chromium installation can pair new pages with the previous worker until Reload is pressed.
+
+All 62 unit tests pass. With the new `theme-help` scenario, Brave passed 25 of 25 and Firefox 20 of 20. The harness now scrolls a control to the middle of the window before Firefox clicks it, because the save bar can cover a control at the bottom edge.

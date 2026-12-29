@@ -284,8 +284,13 @@ export function validTree(nodes, depth = 0, budget = { remaining: 20_000 }) {
 
 export const snapshotLifetime = 30 * 24 * 60 * 60 * 1000;
 
+// Keep snapshots from devices with skewed clocks so devices do not repeatedly delete and re-add them.
+export function retainSnapshot(device, now) {
+  return device.updated <= now + snapshotLifetime && now - device.updated < snapshotLifetime;
+}
+
 export function freshSnapshot(device, now = Date.now()) {
-  return device.updated <= now + 5 * 60_000 && now - device.updated < snapshotLifetime;
+  return device.updated <= now + 24 * 60 * 60_000 && now - device.updated < snapshotLifetime;
 }
 
 export function validSnapshot(device) {

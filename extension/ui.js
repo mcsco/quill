@@ -24,6 +24,22 @@ export function statusText(profile, status) {
     .filter(Boolean).join(" · ");
 }
 
+export function tabLimitText(truncated) {
+  if (!truncated) return "";
+  const { published, open } = truncated;
+  const shared = published ? `Sharing ${published.toLocaleString()} of ${open.toLocaleString()} open tabs.`
+    : "No open tabs are shared because tabs from other devices fill the file.";
+  return `${shared} Quill shares up to ${(1000).toLocaleString()} tabs per device and ${(5000).toLocaleString()} per file.`;
+}
+
+export function refusedText(urls) {
+  if (!urls?.length) return "";
+  const [url] = urls;
+  const [count, them] = urls.length === 1 ? ["1 bookmark, so it is", "it"] : [`${urls.length} bookmarks, so they are`, "them"];
+  const shown = url.length > 80 ? `${url.slice(0, 80)}…` : url;
+  return `Nextcloud refused ${count} not synced: ${shown}${urls.length > 1 ? " and others" : ""}. Save the profile in Settings to try ${them} again.`;
+}
+
 export function element(tag, text, className) {
   const node = document.createElement(tag);
   node.textContent = text;

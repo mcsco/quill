@@ -1,0 +1,38 @@
+// Protocol self-check for the fixture: node test/e2e/fixture-check.mjs
+import assert from "node:assert/strict";
+import { PASSWORD, USER, startServer } from "./fixture-server.mjs";
+const server = await startServer();
+const auth = { Authorization: "Basic " + btoa(`${USER}:${PASSWORD}`) };
+const call = (path, method = "GET", headers = {}, body) => fetch(server.origin + path, { method, headers, body });
+const file = "/dav/x.json";
+assert.equal((await call(file)).status, 404);
+const created = await call(file, "PUT", { "If-None-Match": "*" }, "one");
+assert.equal(created.status, 201);
+const etag = created.headers.get("etag");
+assert.match(etag, /^"[^"]+"$/);
+assert.equal((await call(file, "PUT", { "If-None-Match": "*" }, "two")).status, 412);
+assert.equal((await call(file, "PUT", { "If-Match": '"stale"' }, "two")).status, 412);
+assert.equal((await call(file, "GET", { "If-None-Match": etag })).status, 304);
+assert.equal((await call(file, "PUT", { "If-Match": etag }, "two")).status, 204);
+assert.equal(server.get(file), "two");
+assert.equal((await call("/dav-auth/x.json")).status, 401);
+assert.equal((await call("/dav-auth/x.json", "GET", auth)).status, 404);
+await call(`/__control/file?path=${file}`, "PUT", {}, "");
+assert.equal(server.get(file), "");
+assert.equal((await call(`/__control/file?path=${file}`, "DELETE")).status, 204);
+assert.equal((await call(file)).status, 404);
+const api = async (path, method = "GET", data) => {
+  const response = await call("/index.php/apps/bookmarks/public/rest/v2/" + path, method, auth, data && JSON.stringify(data));
+  return { ...await response.json(), status: response.status };
+};
+const folder = async title => (await api("folder", "POST", { parent_folder: -1, title })).item.id;
+const [a, b] = [await folder("a"), await folder("b")];
+const first = (await api("bookmark", "POST", { url: "https://x.example/", title: "x", folders: [a] })).item;
+const again = (await api("bookmark", "POST", { url: "https://x.example/", title: "y", folders: [b] })).item;
+assert.equal(again.id, first.id);
+assert.deepEqual(again.folders, [a, b]);
+assert.equal((await api("lock", "POST")).status, 200);
+assert.equal((await api("lock", "POST")).status, 423);
+assert.equal((await api("lock", "DELETE")).status, 200);
+await server.close();
+console.log("fixture checks passed");
