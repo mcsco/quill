@@ -77,6 +77,10 @@ From the same review, in both browsers:
 - `nextcloud-refused`, `nextcloud-not-refused`: a refused URL is left out after one failed sync and retried after a save.
   HTTP 403 and a 400 without a reason never exclude a bookmark.
 - `theme-help`: the theme switch applies, persists and reaches the popup; the status card, numbered steps, save bar and every “?” description work.
+- `sync-on-change`: a bookmark change in the synced folder is sent without Sync now, a burst makes one upload, and a
+  sync's own writes start no further sync.
+- `sync-on-change-races`, `sync-on-change-move`: an edit during a slow upload, a switch to receive-only, Sync now right
+  after an edit, and a move between two profiles on one Nextcloud account.
 
 `device.syncInterrupted(method, count)` wraps `bookmarks[method]` in the running background context, so the browser really
 performs `count` calls and the sync then stops. Chromium's worker is stopped through CDP. In Firefox the last call reports an

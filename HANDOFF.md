@@ -137,3 +137,19 @@ Settings is rebuilt as one column of three numbered steps, with profiles as tabs
 - The page must tolerate a status without the new fields: an unpacked Chromium installation can pair new pages with the previous worker until Reload is pressed.
 
 All 62 unit tests pass. With the new `theme-help` scenario, Brave passed 25 of 25 and Firefox 20 of 20. The harness now scrolls a control to the middle of the window before Firefox clicks it, because the save bar can cover a control at the bottom edge.
+
+## Sync on bookmark change, 2026-12-29
+
+The background now syncs a profile about five seconds after a bookmark inside its browser folder is created, changed, moved, or removed.
+
+- `bookmarksChanged` in `background.js` walks up from the changed folder and matches profile folders, so a change elsewhere in the browser starts nothing.
+- Each change restarts the five-second wait, so a burst makes one sync.
+- Receive-only and paused profiles are skipped.
+- A change seen while a profile is syncing queues another sync only if that sync fails or the browser folder then differs from the recorded base, so a sync’s own writes do not start one but an edit made during a slow upload is sent.
+- A sync that starts for a profile cancels its waiting timer, so Sync now is not followed by a second sync. Saving or removing a profile cancels the timer too, and the timer rechecks the profile when it fires, so switching to receive-only cannot delete a just-added bookmark.
+- Bookmark syncs for one Nextcloud account take turns, because the account has one lock. Moving a bookmark between two profiles on one account used to fail the second sync with HTTP 423.
+- The timer does not survive a stopped worker. The scheduled sync is the fallback.
+
+63 unit tests pass. With the `sync-on-change`, `sync-on-change-races`, and `sync-on-change-move` scenarios (the last two came from a review that reproduced the three cases above), Brave passed 28 of 28 and Firefox 23 of 23.
+
+Suggested and not built: change preview before a first sync or deletion review, a restore button for backups, a test-connection button that also probes `If-Match` support, faster first Nextcloud syncs, sync at browser start, and keeping a large deletion’s backup when small ones follow.
